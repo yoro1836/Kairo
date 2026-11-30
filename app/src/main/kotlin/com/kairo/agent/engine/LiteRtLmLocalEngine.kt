@@ -18,6 +18,9 @@ import com.google.ai.edge.litertlm.MessageCallback
 import com.google.ai.edge.litertlm.ModelInfo
 import com.google.ai.edge.litertlm.SamplerConfig
 import com.google.ai.edge.litertlm.ThinkingConfig
+import com.google.ai.edge.litertlm.OpenApiTool
+import com.google.ai.edge.litertlm.tool
+import com.google.gson.JsonParser
 import com.kairo.agent.data.LocalAccelerator
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -332,7 +335,9 @@ class LiteRtLmLocalEngine(private val appContext: Context) {
         image: Bitmap? = null,
         thinkHarder: Boolean = false,
         systemInstruction: String = "",
-        conversationKey: String? = null
+        conversationKey: String? = null,
+        nativeTools: List<String> = emptyList(),
+        toolResponseName: String? = null
     ): Flow<String> = callbackFlow {
         if (modelPath.isBlank()) {
             close(IllegalStateException("No local .litertlm model selected. Open the Model menu to pick or import an Exynos NPU .litertlm model."))
@@ -365,7 +370,7 @@ class LiteRtLmLocalEngine(private val appContext: Context) {
             }
             try {
                 val fullConvKey = conversationKey?.let {
-                    "$it|${activeState.key.modelPath}|${activeState.resolvedAccelerator}|${activeState.key.visionEnabled}|$thinkHarder|$systemInstruction"
+                    "$it|${activeState.key.modelPath}|${activeState.resolvedAccelerator}|${activeState.key.visionEnabled}|$thinkHarder|$systemInstruction|${nativeTools.hashCode()}"
                 }
                 val conv: Conversation = synchronized(conversationLock) {
                     val existing = sharedConversation
@@ -388,7 +393,11 @@ class LiteRtLmLocalEngine(private val appContext: Context) {
                         )
                         val convConfig = ConversationConfig(
                             systemInstruction = systemInstruction.takeIf { it.isNotBlank() }?.let { Contents.of(Content.Text(it)) },
+                            tools = nativeTools.map { spec -> tool(JsonSpecTool(spec)) },
                             samplerConfig = sampler,
+                            // Kairo executes tools itself (permission prompts, Android APIs), so the
+                            // SDK only renders the tool specs into the model's native chat template.
+                            automaticToolCalling = false,
                             thinkingConfig = ThinkingConfig(enableThinking = thinkHarder)
                         )
                         val created = activeState.engine.createConversation(convConfig)
@@ -412,6 +421,15 @@ class LiteRtLmLocalEngine(private val appContext: Context) {
                     add(Content.Text(userQuery))
                 }
                 val contents = Contents.of(contentItems)
+                val outgoing: Message = if (toolResponseName != null) {
+                    val payload: Any = runCatching { JsonParser.parseString(userQuery) }
+                        .getOrNull()
+                        ?.takeIf { it.isJsonObject || it.isJsonArray }
+                        ?: userQuery
+                    Message.tool(Contents.of(Content.ToolResponse(toolResponseName, payload)))
+                } else {
+                    Message.user(contents)
+                }
 
                 val doneSignal = kotlinx.coroutines.CompletableDeferred<Throwable?>()
                 val rawBuffer = StringBuilder()
@@ -425,11 +443,11 @@ class LiteRtLmLocalEngine(private val appContext: Context) {
                 )
 
                 conv.sendMessageAsync(
-                    contents = contents,
+                    outgoing,
                     callback = object : MessageCallback {
                         override fun onMessage(message: Message) {
                             if (cancelled.get()) return
-                            val delta = extractMessageText(message)
+                            val delta = extractMessageText(message) + toolCallsAsLfmXml(message)
                             if (delta.isNotEmpty()) {
                                 if (!loggedFirstToken) {
                                     loggedFirstToken = true
@@ -629,6 +647,32 @@ class LiteRtLmLocalEngine(private val appContext: Context) {
                 }
             }
         }
+    }
+
+    /** If the SDK already parsed tool calls, re-emit them as LFM XML so the agent parser sees them. */
+    private fun toolCallsAsLfmXml(message: Message): String {
+        val calls = message.toolCalls
+        if (calls.isEmpty()) return ""
+        return buildString {
+            for (call in calls) {
+                append("<tool_call><function=").append(call.name).append(">")
+                for ((k, v) in call.arguments) {
+                    val value = when (v) {
+                        is Map<*, *>, is List<*> -> com.google.gson.Gson().toJson(v)
+                        else -> v.toString()
+                    }
+                    append("<parameter=").append(k).append(">").append(value).append("</parameter>")
+                }
+                append("</function></tool_call>")
+            }
+        }
+    }
+
+    /** Tool spec rendered by the SDK into the chat template; execution is done by Kairo. */
+    private class JsonSpecTool(private val spec: String) : OpenApiTool {
+        override fun getToolDescriptionJsonString(): String = spec
+        override fun execute(paramsJsonString: String): String =
+            """{"error":"executed by Kairo agent"}"""
     }
 
     private fun encodeBitmapForVision(bitmap: Bitmap): ByteArray {

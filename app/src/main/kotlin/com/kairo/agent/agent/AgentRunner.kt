@@ -100,7 +100,7 @@ class AgentRunner(
                 if (explicitToolMatch != null) {
                     val toolName = explicitToolMatch.groupValues[1]
                     val spec = LocalToolCatalog.search(toolName, rootPowerMode = settings.rootPowerMode, maxResults = 2)
-                    append("\nMatching tool:\n$spec\nCall `$toolName` via <tool_call>{\"tool\":\"$toolName\",\"args\":{...}}</tool_call>.")
+                    append("\nMatching tool:\n$spec\nCall run_action with tool=$toolName.")
                 }
             }
         } else {
@@ -119,6 +119,7 @@ class AgentRunner(
         } else {
             null
         }
+        val nativeTools = if (isLocalLiteRt) LocalToolCatalog.nativeToolSpecs() else emptyList()
         val firstTurnRaw = StringBuilder()
 
         engine.streamResponse(
@@ -127,7 +128,8 @@ class AgentRunner(
             thinkHarder = thinkHarder,
             settings = settings,
             systemInstruction = nativeSystemInstruction,
-            conversationKey = localConversationKey
+            conversationKey = localConversationKey,
+            nativeTools = nativeTools
         ).collect { chunk ->
             if (firstTokenMs == 0L) firstTokenMs = System.currentTimeMillis()
             chunkCount += if (isLocalLiteRt) {
@@ -142,7 +144,10 @@ class AgentRunner(
             }
         }
 
-        var rawOutput = firstTurnRaw.toString()
+        var rawOutput = tools.unwrapRunAction(firstTurnRaw.toString())
+        // Name of the function the model actually called (run_action or a core tool); the native
+        // tool response must answer that function.
+        var calledFunction = tools.extractToolName(firstTurnRaw.toString()) ?: ""
         val autoSavedMemories = if (incognito) emptyList() else tools.extractAndSaveMemories(rawOutput)
 
         if (!tools.hasToolCall(rawOutput)) {
@@ -176,11 +181,14 @@ class AgentRunner(
             discoveryResult.summary?.let {
                 emit(AgentStreamEvent.ToolCompleted(summary = it, success = discoveryResult.success))
             }
-            val selectionPrompt = buildString {
+            val selectionPrompt = if (isLocalLiteRt) {
+                discoveryResult.resultData.orEmpty()
+            } else buildString {
                 appendLine("Matching Android tools:")
                 appendLine(discoveryResult.resultData.orEmpty())
                 append("""Call the best matching tool using ONLY <tool_call>{"tool":"NAME","args":{...}}</tool_call>, or reply directly to the user if no tool is needed.""")
             }
+            val toolResponseNameForCall: String? = detectedTool
             val selectionRaw = StringBuilder()
             var selectionFirstTokenMs = 0L
             var selectionTokens = 0
@@ -189,7 +197,9 @@ class AgentRunner(
                 thinkHarder = thinkHarder,
                 settings = settings,
                 systemInstruction = nativeSystemInstruction,
-                conversationKey = localConversationKey
+                conversationKey = localConversationKey,
+                nativeTools = nativeTools,
+                toolResponseName = if (isLocalLiteRt) toolResponseNameForCall else null
             ).collect { chunk ->
                 if (selectionFirstTokenMs == 0L) selectionFirstTokenMs = System.currentTimeMillis()
                 selectionTokens += if (isLocalLiteRt) {
@@ -203,7 +213,8 @@ class AgentRunner(
                     emit(AgentStreamEvent.PartialText(visible, computeStats(startMs, selectionFirstTokenMs, selectionTokens, sampleProcessRam = false)))
                 }
             }
-            rawOutput = selectionRaw.toString()
+            calledFunction = tools.extractToolName(selectionRaw.toString()) ?: calledFunction
+            rawOutput = tools.unwrapRunAction(selectionRaw.toString())
             if (!tools.hasToolCall(rawOutput) || tools.extractToolName(rawOutput) in TOOL_DISCOVERY_NAMES) {
                 val clean = tools.stripToolCallMarkup(rawOutput)
                     .ifBlank { "I looked up available tools, please try phrasing your request again." }
@@ -245,7 +256,10 @@ class AgentRunner(
         // Self-healing retry loop: if a tool call fails, feed the error back once so Kairo can course-correct
         if (!actionResult.success) {
             val retryPrompt = if (isLocalLiteRt) {
-                "Tool `${actionResult.toolName ?: detectedTool}` failed: ${actionResult.summary ?: actionResult.resultData}. Try another matching tool call if possible, or explain politely."
+                org.json.JSONObject()
+                    .put("success", false)
+                    .put("error", (actionResult.summary ?: actionResult.resultData).orEmpty())
+                    .toString()
             } else {
                 tools.buildFollowUpPrompt(
                     userMessage = "$userPrompt\n[System: Previous tool `${actionResult.toolName ?: detectedTool}` failed with: ${actionResult.summary ?: actionResult.resultData}. Course-correct with another tool call if possible, or explain clearly.]",
@@ -256,14 +270,18 @@ class AgentRunner(
                 )
             }
             val retryRaw = StringBuilder()
+            val toolResponseNameForCall: String? = calledFunction.ifBlank { actionResult.toolName ?: detectedTool }
             engine.streamResponse(
                 userQuery = retryPrompt,
                 thinkHarder = thinkHarder,
                 settings = settings,
                 systemInstruction = nativeSystemInstruction,
-                conversationKey = localConversationKey
+                conversationKey = localConversationKey,
+                nativeTools = nativeTools,
+                toolResponseName = if (isLocalLiteRt) toolResponseNameForCall else null
             ).collect { chunk -> retryRaw.append(chunk) }
-            val retryStr = retryRaw.toString()
+            val retryStr = tools.unwrapRunAction(retryRaw.toString())
+            calledFunction = tools.extractToolName(retryRaw.toString()) ?: calledFunction
             if (tools.hasToolCall(retryStr)) {
                 val retryTool = tools.extractToolName(retryStr) ?: "action"
                 if (retryTool !in DANGEROUS_TOOLS || confirmDangerousTool == null || confirmDangerousTool(retryTool, retryStr.take(240))) {
@@ -282,9 +300,10 @@ class AgentRunner(
         }
 
         val followUpPrompt = if (isLocalLiteRt) {
-            "Tool `${actionResult.toolName ?: detectedTool}` result (success=${actionResult.success}):\n" +
-                "${actionResult.resultData ?: summary.orEmpty()}\n" +
-                "Reply naturally and politely in the user's language based on this result. Do NOT emit <tool_call>."
+            org.json.JSONObject()
+                .put("success", actionResult.success)
+                .put("result", (actionResult.resultData ?: summary).orEmpty())
+                .toString()
         } else {
             tools.buildFollowUpPrompt(
                 userMessage = userPrompt,
@@ -303,7 +322,9 @@ class AgentRunner(
             thinkHarder = thinkHarder,
             settings = settings,
             systemInstruction = nativeSystemInstruction,
-            conversationKey = localConversationKey
+            conversationKey = localConversationKey,
+            nativeTools = nativeTools,
+            toolResponseName = if (isLocalLiteRt) calledFunction.ifBlank { actionResult.toolName ?: detectedTool } else null
         ).collect { chunk ->
             if (secondTurnFirstTokenMs == 0L) secondTurnFirstTokenMs = System.currentTimeMillis()
             if (firstTokenMs == 0L) firstTokenMs = secondTurnFirstTokenMs

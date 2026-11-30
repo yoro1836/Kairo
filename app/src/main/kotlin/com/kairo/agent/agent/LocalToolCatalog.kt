@@ -296,6 +296,43 @@ object LocalToolCatalog {
         )
     )
 
+    /**
+     * Tool specs passed natively to LiteRT-LM (ConversationConfig.tools) so they are rendered in the
+     * model's trained tool format (LFM3: <tools>...</tools>, <tool_call><function=...>).
+     * Verified on host with LFM3-VL-2B: device/time/storage questions call the core tools directly;
+     * other actions go search_tools -> run_action(tool, args). Plain chat calls no tool.
+     */
+    val NATIVE_TOOL_NAMES = listOf("get_device_status", "get_current_time", "get_storage_and_memory", "search_tools", "run_action")
+
+    fun nativeToolSpecs(): List<String> = listOf(
+        spec("get_device_status", "Get battery level, charging state, network, phone model and Android version of this phone."),
+        spec("get_current_time", "Get the current local date, time, weekday and timezone."),
+        spec("get_storage_and_memory", "Get free/total storage and RAM of this phone."),
+        spec(
+            "search_tools",
+            "Search phone actions (alarms, timers, apps, settings, flashlight, calls, messages, contacts, weather, location, notes, memory, ...) and return matching tool names with their parameters.",
+            "query" to "keywords describing the action"
+        ),
+        spec(
+            "run_action",
+            "Run a phone action found by search_tools.",
+            "tool" to "exact tool name returned by search_tools",
+            "args" to "JSON object string with that tool's parameters"
+        )
+    )
+
+    private fun spec(name: String, description: String, vararg params: Pair<String, String>): String {
+        val props = org.json.JSONObject()
+        params.forEach { (k, d) -> props.put(k, org.json.JSONObject().put("type", "string").put("description", d)) }
+        val parameters = org.json.JSONObject().put("type", "object").put("properties", props)
+        if (params.isNotEmpty()) parameters.put("required", org.json.JSONArray(params.map { it.first }))
+        return org.json.JSONObject()
+            .put("name", name)
+            .put("description", description)
+            .put("parameters", parameters)
+            .toString()
+    }
+
     private val CORE_FALLBACK_NAMES = listOf(
         "get_device_status",
         "get_storage_and_memory",
@@ -312,7 +349,38 @@ object LocalToolCatalog {
         rootPowerMode: Boolean = false,
         mcpServers: List<String> = emptyList(),
         maxResults: Int = 6
+    ): String = buildString {
+        searchEntries(query, rootPowerMode, mcpServers, maxResults).forEach { appendLine(it.formatForPrompt()) }
+    }.trimEnd()
+
+    /** search_tools result sent back to the model as a native tool response. */
+    fun searchAsToolResponse(
+        query: String,
+        rootPowerMode: Boolean = false,
+        mcpServers: List<String> = emptyList(),
+        maxResults: Int = 6
     ): String {
+        val arr = org.json.JSONArray()
+        searchEntries(query, rootPowerMode, mcpServers, maxResults).forEach { e ->
+            arr.put(
+                org.json.JSONObject()
+                    .put("name", e.name)
+                    .put("description", e.description)
+                    .put("args", e.argsSpec)
+            )
+        }
+        return org.json.JSONObject()
+            .put("matching_tools", arr)
+            .put("next", "Call run_action with tool=<name> and args=<JSON parameters>, or answer directly if none fits.")
+            .toString()
+    }
+
+    fun searchEntries(
+        query: String,
+        rootPowerMode: Boolean = false,
+        mcpServers: List<String> = emptyList(),
+        maxResults: Int = 6
+    ): List<Entry> {
         val allEntries = buildList {
             addAll(entries)
             if (mcpServers.isNotEmpty()) {
@@ -377,8 +445,6 @@ object LocalToolCatalog {
             CORE_FALLBACK_NAMES.mapNotNull { name -> allEntries.find { it.name == name } }.take(maxResults)
         }
 
-        return buildString {
-            selected.forEach { appendLine(it.formatForPrompt()) }
-        }.trimEnd()
+        return selected
     }
 }

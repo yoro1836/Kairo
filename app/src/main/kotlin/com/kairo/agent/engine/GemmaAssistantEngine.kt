@@ -235,7 +235,9 @@ class GemmaAssistantEngine(context: Context? = null) {
         thinkHarder: Boolean = false,
         settings: AgentSettings = AgentSettings(),
         systemInstruction: String = "",
-        conversationKey: String? = null
+        conversationKey: String? = null,
+        nativeTools: List<String> = emptyList(),
+        toolResponseName: String? = null
     ): Flow<String> {
         // A selected local .litertlm model always wins over AICore in AUTO mode (Exynos NPU first).
         val preferLocalModel = settings.backendMode == EngineBackendMode.AUTO &&
@@ -255,7 +257,9 @@ class GemmaAssistantEngine(context: Context? = null) {
                 image = image,
                 thinkHarder = thinkHarder,
                 systemInstruction = systemInstruction,
-                conversationKey = conversationKey
+                conversationKey = conversationKey,
+                nativeTools = nativeTools,
+                toolResponseName = toolResponseName
             )
         }
 

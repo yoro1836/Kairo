@@ -107,9 +107,8 @@ class AndroidAgentTools(
         if (incognito) {
             appendLine("Incognito mode: do not use or save personal memory.")
         }
-        appendLine("""To look up Android tools for phone info, storage, time, weather, alarms, settings, apps, contacts, or memory, emit ONLY:""")
-        appendLine("""<tool_call>{"tool":"search_tools","args":{"query":"keywords"}}</tool_call>""")
-        append("Never say you cannot access phone info or actions—call search_tools first.")
+        appendLine("Use the provided tools for real phone information or actions; never guess values.")
+        append("For other phone actions call search_tools, then run_action.")
     }
 
     fun buildAgentPrompt(
@@ -391,6 +390,35 @@ class AndroidAgentTools(
         return AgentActionResult(executed = false)
     }
 
+    private fun unwrapRunActionArgs(args: JSONObject): Pair<String, JSONObject> {
+        val inner = args.optString("tool").trim()
+        val innerArgs = when (val raw = args.opt("args")) {
+            is JSONObject -> raw
+            is String -> if (raw.isBlank()) JSONObject() else parseFlexibleArgs(raw)
+            else -> JSONObject()
+        }
+        return inner to innerArgs
+    }
+
+    /**
+     * Rewrites a native `run_action(tool, args)` call into a direct call of the inner tool so the
+     * rest of the agent pipeline (tool name, danger confirmation, friendly text) sees the real tool.
+     */
+    fun unwrapRunAction(rawOutput: String): String {
+        val match = LFM_XML_CALL_REGEX.find(rawOutput) ?: return rawOutput
+        if (match.groupValues[1].trim() != "run_action") return rawOutput
+        val (inner, innerArgs) = unwrapRunActionArgs(parseLfmXmlParams(match.groupValues[2]))
+        if (inner.isBlank()) return rawOutput
+        val call = buildString {
+            append("<tool_call><function=").append(inner).append(">")
+            innerArgs.keys().forEach { k ->
+                append("<parameter=").append(k).append(">").append(innerArgs.opt(k).toString()).append("</parameter>")
+            }
+            append("</function></tool_call>")
+        }
+        return rawOutput.replaceRange(match.range, call)
+    }
+
     private fun parseLfmXmlParams(body: String): JSONObject {
         val obj = JSONObject()
         LFM_XML_PARAM_REGEX.findAll(body).forEach { m ->
@@ -440,6 +468,13 @@ class AndroidAgentTools(
         attachedImage: Bitmap?,
         rootPowerMode: Boolean
     ): AgentActionResult {
+        if (tool == "run_action") {
+            val (inner, innerArgs) = unwrapRunActionArgs(args)
+            if (inner.isBlank() || inner == "run_action" || inner in setOf("search_tools", "find_tools", "list_tools")) {
+                return AgentActionResult(executed = true, summary = "Action failed: missing tool name", resultData = "run_action needs a tool name from search_tools", success = false)
+            }
+            return dispatchTool(inner, innerArgs, attachedImage, rootPowerMode)
+        }
         val result = when (tool) {
             "search_tools", "find_tools", "list_tools" -> {
                 val query = args.optString("query")
@@ -448,7 +483,7 @@ class AndroidAgentTools(
                 val mcpServers = McpClientManager.parseServerUrls(
                     com.kairo.agent.data.AgentSettingsStore(context).load().mcpServerUrls
                 )
-                val matches = LocalToolCatalog.search(
+                val matches = LocalToolCatalog.searchAsToolResponse(
                     query = query,
                     rootPowerMode = rootPowerMode,
                     mcpServers = mcpServers
