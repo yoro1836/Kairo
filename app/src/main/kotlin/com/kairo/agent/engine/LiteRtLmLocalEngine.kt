@@ -64,6 +64,16 @@ object LiteRtLmModelUtils {
             .trim()
     }
 
+    fun formatShortModelName(path: String): String {
+        val name = File(path).name
+            .removeSuffix(".litertlm")
+            .removeSuffix(".task")
+            .trim()
+        if (name.isBlank()) return "Local Model"
+        val head = name.substringBefore('_').trim()
+        return if (head.length >= 3) head else name.replace('_', ' ')
+    }
+
     fun resolveVisionAccelerator(
         modelSupportsVision: Boolean,
         preferredAccelerator: LocalAccelerator
@@ -226,6 +236,43 @@ class LiteRtLmLocalEngine(private val appContext: Context) {
                 tmpFile.delete()
             }
             inspectModelFile(destFile)
+        }
+    }
+
+    suspend fun deleteModel(modelPath: String): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val file = File(modelPath)
+            val displayName = LiteRtLmModelUtils.formatModelDisplayName(modelPath)
+            if (!file.exists()) {
+                return@runCatching "Removed missing entry ($displayName)"
+            }
+            // If a non-NPU engine is loaded for this file, release it cleanly; for NPU, avoid early
+            // close() due to Samsung npu-session.c ABBA deadlock — simply detach shared handle and unlink.
+            engineMutex.withLock {
+                val cur = sharedActiveEngine
+                if (cur != null && cur.key.modelPath == modelPath) {
+                    if (cur.resolvedAccelerator == LocalAccelerator.NPU) {
+                        leakedNpuEngines.add(cur.engine)
+                        sharedActiveEngine = null
+                    } else {
+                        releaseSharedEngineLocked()
+                    }
+                }
+            }
+            val deleted = file.delete()
+            if (!deleted && file.exists()) {
+                throw IllegalStateException("Cannot delete ${file.name} (check storage permission or delete from file manager)")
+            }
+            // Also clean up associated XNNPACK weight cache files
+            val cacheDir = File(appContext.cacheDir, "litertlm_cache")
+            if (cacheDir.isDirectory) {
+                cacheDir.listFiles()?.forEach { cf ->
+                    if (cf.name.startsWith(file.name)) {
+                        runCatching { cf.delete() }
+                    }
+                }
+            }
+            "Deleted $displayName"
         }
     }
 

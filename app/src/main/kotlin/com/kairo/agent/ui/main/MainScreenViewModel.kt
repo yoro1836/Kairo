@@ -190,6 +190,29 @@ class MainScreenViewModel(
         }
     }
 
+    fun deleteLocalLiteRtModel(modelPath: String) {
+        if (modelPath.isBlank()) return
+        viewModelScope.launch {
+            val result = engine.deleteLocalLiteRtModel(modelPath)
+            result.onSuccess { msg ->
+                val cur = _state.value.settings
+                if (cur.liteRtModelPath == modelPath) {
+                    val remaining = engine.discoverLocalLiteRtModels().firstOrNull()?.path.orEmpty()
+                    val updated = cur.copy(liteRtModelPath = remaining)
+                    settingsStore?.save(updated)
+                    _state.update { it.copy(settings = updated, statusDetail = msg) }
+                } else {
+                    _state.update { it.copy(statusDetail = msg) }
+                }
+                refreshStatus()
+            }.onFailure { err ->
+                _state.update {
+                    it.copy(statusDetail = err.localizedMessage ?: "Failed to delete .litertlm model.")
+                }
+            }
+        }
+    }
+
     fun runCompatibilityChecks() {
         val checker = compatibilityChecker ?: return
         viewModelScope.launch {

@@ -73,6 +73,11 @@ class GemmaAssistantEngine(context: Context? = null) {
         return local.importModelFromUri(uri, onProgress)
     }
 
+    suspend fun deleteLocalLiteRtModel(modelPath: String): Result<String> {
+        val local = liteRtEngine ?: return Result.failure(IllegalStateException("Local LiteRT-LM engine requires Android Context."))
+        return local.deleteModel(modelPath)
+    }
+
     suspend fun isLocalLiteRtModelReady(modelPath: String): Boolean {
         return liteRtEngine?.isModelReady(modelPath) == true
     }

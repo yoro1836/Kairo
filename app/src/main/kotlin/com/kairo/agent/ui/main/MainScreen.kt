@@ -498,6 +498,7 @@ fun MainScreen(
                 onSelectLocalLiteRtModel = { path -> viewModel.selectLocalLiteRtModel(path) },
                 onSelectLocalAccelerator = { accel -> viewModel.selectLocalAccelerator(accel) },
                 onImportLocalLiteRtModel = { pickLiteRtModelLauncher.launch(arrayOf("*/*")) },
+                onDeleteLocalLiteRtModel = { path -> viewModel.deleteLocalLiteRtModel(path) },
                 modifier = modifier
             )
         }
@@ -551,6 +552,7 @@ internal fun MainScreenContent(
     onSelectLocalLiteRtModel: (String) -> Unit = {},
     onSelectLocalAccelerator: (com.kairo.agent.data.LocalAccelerator) -> Unit = {},
     onImportLocalLiteRtModel: () -> Unit = {},
+    onDeleteLocalLiteRtModel: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
@@ -564,6 +566,7 @@ internal fun MainScreenContent(
     var liveSheetFraction by remember { mutableStateOf(0f) }
     var sparkleTaps by remember { mutableStateOf(0) }
     var pendingDeleteChat by remember { mutableStateOf<ChatRecord?>(null) }
+    var pendingDeleteLocalModel by remember { mutableStateOf<com.kairo.agent.engine.LiteRtLocalModel?>(null) }
     var showClearAllConfirm by remember { mutableStateOf(false) }
     val context = LocalContext.current
     val agentQuickActions = listOf(
@@ -732,6 +735,31 @@ internal fun MainScreenContent(
             },
             dismissButton = {
                 TextButton(onClick = { pendingDeleteChat = null }) { Text(stringResource(R.string.cancel), color = GeminiTextSecondary) }
+            }
+        )
+    }
+
+    pendingDeleteLocalModel?.let { modelToDelete ->
+        com.kairo.agent.ui.components.KairoAlertDialog(
+            onDismissRequest = { pendingDeleteLocalModel = null },
+            containerColor = com.kairo.agent.ui.components.pluginSurfaceColor(GeminiDrawerBg),
+            titleContentColor = GeminiTextPrimary,
+            textContentColor = GeminiTextSecondary,
+            icon = { Icon(Icons.Default.DeleteOutline, contentDescription = null, tint = Color(0xFFF28B82)) },
+            title = { Text("Delete Model File?", fontWeight = FontWeight.SemiBold) },
+            text = {
+                Text(
+                    "${modelToDelete.displayName} (${com.kairo.agent.engine.LiteRtLmModelUtils.formatFileSize(modelToDelete.sizeBytes)})\n\n${modelToDelete.path}"
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    onDeleteLocalLiteRtModel(modelToDelete.path)
+                    pendingDeleteLocalModel = null
+                }) { Text(stringResource(R.string.delete)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteLocalModel = null }) { Text(stringResource(R.string.cancel), color = GeminiTextSecondary) }
             }
         )
     }
@@ -1065,10 +1093,15 @@ internal fun MainScreenContent(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
                         IconButton(onClick = { scope.launch { drawerState.open() } }) { TwoLineMenuIcon() }
                         Row(
                             modifier = Modifier
+                                .weight(1f, fill = false)
                                 .clip(RoundedCornerShape(50))
                                 .clickable(
                                     interactionSource = remember { MutableInteractionSource() },
@@ -1081,7 +1114,7 @@ internal fun MainScreenContent(
                             val modelSubtitle = when (state.settings.backendMode) {
                                 com.kairo.agent.data.EngineBackendMode.LITERT_LM -> {
                                     val modelName = if (state.settings.liteRtModelPath.isNotBlank()) {
-                                        com.kairo.agent.engine.LiteRtLmModelUtils.formatModelDisplayName(state.settings.liteRtModelPath)
+                                        com.kairo.agent.engine.LiteRtLmModelUtils.formatShortModelName(state.settings.liteRtModelPath)
                                     } else {
                                         "Select .litertlm"
                                     }
@@ -1090,13 +1123,28 @@ internal fun MainScreenContent(
                                 com.kairo.agent.data.EngineBackendMode.CLOUD_AI -> "Cloud • ${state.settings.cloudModelName}"
                                 com.kairo.agent.data.EngineBackendMode.LOCAL_HTTP -> state.settings.localModelName
                                 else -> if (state.settings.liteRtModelPath.isNotBlank() && state.availableAiCoreModels.none { it.availability == ModelAvailability.AVAILABLE }) {
-                                    "${state.settings.liteRtAccelerator.shortLabel} • ${com.kairo.agent.engine.LiteRtLmModelUtils.formatModelDisplayName(state.settings.liteRtModelPath)}"
+                                    "${state.settings.liteRtAccelerator.shortLabel} • ${com.kairo.agent.engine.LiteRtLmModelUtils.formatShortModelName(state.settings.liteRtModelPath)}"
                                 } else {
                                     "Gemma 4"
                                 }
                             }
-                            Text("Kairo", color = GeminiTextPrimary, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Medium)
-                            Text(modelSubtitle, color = GeminiTextSecondary, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(
+                                "Kairo",
+                                color = GeminiTextPrimary,
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                            Text(
+                                modelSubtitle,
+                                color = GeminiTextSecondary,
+                                style = MaterialTheme.typography.titleMedium,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
+                            )
                             Icon(Icons.Default.KeyboardArrowDown, contentDescription = "Model status", tint = GeminiTextSecondary, modifier = Modifier.size(18.dp))
                         }
                     }
@@ -1115,6 +1163,8 @@ internal fun MainScreenContent(
                                     color = Color(0xFFF28B82),
                                     style = MaterialTheme.typography.labelSmall,
                                     fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    softWrap = false,
                                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                                 )
                             }
@@ -1124,6 +1174,8 @@ internal fun MainScreenContent(
                                     text = "${"%.1f".format(state.nerdStats.tokensPerSec)} tok/s • ${state.nerdStats.ramUsedMb}MB",
                                     color = GeminiAccentBlue,
                                     style = MaterialTheme.typography.labelSmall,
+                                    maxLines = 1,
+                                    softWrap = false,
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                                 )
                             }
@@ -1793,8 +1845,24 @@ internal fun MainScreenContent(
                                             style = MaterialTheme.typography.labelSmall
                                         )
                                     }
-                                    if (isSelected) {
-                                        Icon(Icons.Default.CheckCircle, contentDescription = null, tint = GeminiAccentBlue, modifier = Modifier.size(18.dp))
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(2.dp)
+                                    ) {
+                                        if (isSelected) {
+                                            Icon(Icons.Default.CheckCircle, contentDescription = null, tint = GeminiAccentBlue, modifier = Modifier.size(18.dp))
+                                        }
+                                        IconButton(
+                                            onClick = { pendingDeleteLocalModel = localModel },
+                                            modifier = Modifier.size(34.dp)
+                                        ) {
+                                            Icon(
+                                                Icons.Default.DeleteOutline,
+                                                contentDescription = "Delete model",
+                                                tint = Color(0xFFF28B82),
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
                                     }
                                 }
                             }
