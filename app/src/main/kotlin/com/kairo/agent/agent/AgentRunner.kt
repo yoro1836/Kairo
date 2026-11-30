@@ -79,7 +79,9 @@ class AgentRunner(
             (settings.backendMode == com.kairo.agent.data.EngineBackendMode.AUTO && settings.liteRtModelPath.isNotBlank())
         val explicitToolMatch = Regex("""(?:^|\s)[/@]([a-z_]{3,})\b""").find(userPrompt.trim())
 
-        val nativeSystemInstruction = if (isLocalLiteRt) {
+        // A/B switch: marker file -> plain chat like Box (no system instruction, no tool specs)
+        val plainPrompt = isLocalLiteRt && java.io.File("/sdcard/Download/kairo_plain_prompt").exists()
+        val nativeSystemInstruction = if (isLocalLiteRt && !plainPrompt) {
             tools.buildLocalSystemInstruction(
                 persona = persona,
                 rootPowerMode = settings.rootPowerMode,
@@ -119,7 +121,7 @@ class AgentRunner(
         } else {
             null
         }
-        val nativeTools = if (isLocalLiteRt) LocalToolCatalog.nativeToolSpecs() else emptyList()
+        val nativeTools = if (isLocalLiteRt && !plainPrompt) LocalToolCatalog.nativeToolSpecs() else emptyList()
         val firstTurnRaw = StringBuilder()
 
         engine.streamResponse(
