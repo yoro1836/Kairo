@@ -340,7 +340,59 @@ class AgentRunner(
             }
         }
 
-        val finalClean = tools.stripToolCallMarkup(secondTurnRaw.toString())
+        // Local models may chain tools (e.g. get_current_time -> run_action(set_alarm)).
+        // Keep answering tool calls with native tool responses for a few rounds.
+        var lastRaw = secondTurnRaw.toString()
+        var chainRounds = 0
+        while (isLocalLiteRt && tools.hasToolCall(lastRaw) && chainRounds < MAX_LOCAL_TOOL_ROUNDS) {
+            chainRounds++
+            val chainCalled = tools.extractToolName(lastRaw) ?: break
+            val chainRaw = tools.unwrapRunAction(lastRaw)
+            val chainTool = tools.extractToolName(chainRaw) ?: break
+            val chainPayload: String = if (
+                chainTool in DANGEROUS_TOOLS && confirmDangerousTool != null &&
+                !confirmDangerousTool(chainTool, tools.formatFriendlyToolDescription(chainTool, chainRaw))
+            ) {
+                org.json.JSONObject().put("success", false).put("error", "cancelled by user").toString()
+            } else {
+                emit(AgentStreamEvent.RunningTool(chainTool))
+                val chainResult = tools.executeFromModelOutput(
+                    rawOutput = chainRaw,
+                    attachedImage = image,
+                    rootPowerMode = settings.rootPowerMode
+                )
+                chainResult.summary?.let { emit(AgentStreamEvent.ToolCompleted(summary = it, success = chainResult.success)) }
+                if (chainTool in TOOL_DISCOVERY_NAMES) {
+                    chainResult.resultData.orEmpty()
+                } else {
+                    org.json.JSONObject()
+                        .put("success", chainResult.success)
+                        .put("result", (chainResult.resultData ?: chainResult.summary).orEmpty())
+                        .toString()
+                }
+            }
+            val chainBuf = StringBuilder()
+            engine.streamResponse(
+                userQuery = chainPayload,
+                thinkHarder = thinkHarder,
+                settings = settings,
+                systemInstruction = nativeSystemInstruction,
+                conversationKey = localConversationKey,
+                nativeTools = nativeTools,
+                toolResponseName = chainCalled
+            ).collect { chunk ->
+                secondTurnTokens += 1
+                chainBuf.append(chunk)
+                val visible = tools.stripToolCallMarkup(chainBuf.toString())
+                if (visible.isNotEmpty()) {
+                    emit(AgentStreamEvent.PartialText(visible, computeStats(startMs, secondTurnFirstTokenMs, secondTurnTokens, sampleProcessRam = false)))
+                }
+            }
+            lastRaw = chainBuf.toString()
+        }
+
+        val finalClean = tools.stripToolCallMarkup(lastRaw)
+            .ifBlank { tools.stripToolCallMarkup(secondTurnRaw.toString()) }
             .ifBlank { tools.stripToolCallMarkup(rawOutput) }
             .ifBlank { actionResult.resultData?.takeIf { it.isNotBlank() } ?: summary.orEmpty() }
             .ifBlank { "Done." }
@@ -410,6 +462,7 @@ class AgentRunner(
 
     private companion object {
         val TOOL_DISCOVERY_NAMES = setOf("search_tools", "find_tools", "list_tools")
+        const val MAX_LOCAL_TOOL_ROUNDS = 3
         val DANGEROUS_TOOLS = setOf(
             "call_person", "dial_phone", "text_person", "send_sms",
             "send_whatsapp", "send_email", "run_shell_command",
