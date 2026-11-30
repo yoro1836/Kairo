@@ -225,11 +225,17 @@ class GemmaAssistantEngine(context: Context? = null) {
         runCatching { client.warmup() }
     }
 
+    fun resetLocalConversation() {
+        liteRtEngine?.resetConversation()
+    }
+
     fun streamResponse(
         userQuery: String,
         image: Bitmap? = null,
         thinkHarder: Boolean = false,
-        settings: AgentSettings = AgentSettings()
+        settings: AgentSettings = AgentSettings(),
+        systemInstruction: String = "",
+        conversationKey: String? = null
     ): Flow<String> {
         // A selected local .litertlm model always wins over AICore in AUTO mode (Exynos NPU first).
         val preferLocalModel = settings.backendMode == EngineBackendMode.AUTO &&
@@ -247,7 +253,9 @@ class GemmaAssistantEngine(context: Context? = null) {
                 accelerator = settings.liteRtAccelerator,
                 userQuery = userQuery,
                 image = image,
-                thinkHarder = thinkHarder
+                thinkHarder = thinkHarder,
+                systemInstruction = systemInstruction,
+                conversationKey = conversationKey
             )
         }
 

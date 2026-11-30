@@ -290,12 +290,23 @@ class LiteRtLmLocalEngine(private val appContext: Context) {
         }
     }
 
+    fun resetConversation() {
+        synchronized(conversationLock) {
+            runCatching { sharedConversation?.close() }
+            sharedConversation = null
+            sharedConversationKey = null
+            sharedConversationTurns = 0
+        }
+    }
+
     fun streamResponse(
         modelPath: String,
         accelerator: LocalAccelerator,
         userQuery: String,
         image: Bitmap? = null,
-        thinkHarder: Boolean = false
+        thinkHarder: Boolean = false,
+        systemInstruction: String = "",
+        conversationKey: String? = null
     ): Flow<String> = callbackFlow {
         if (modelPath.isBlank()) {
             close(IllegalStateException("No local .litertlm model selected. Open the Model menu to pick or import an Exynos NPU .litertlm model."))
@@ -304,6 +315,7 @@ class LiteRtLmLocalEngine(private val appContext: Context) {
 
         val cancelled = AtomicBoolean(false)
         var conversation: Conversation? = null
+        var shouldKeepConversation = false
 
         val activeState = try {
             ensureEngineLoaded(modelPath, accelerator)
@@ -323,16 +335,43 @@ class LiteRtLmLocalEngine(private val appContext: Context) {
                 return@withLock
             }
             try {
-                val sampler = SamplerConfig(
-                    topK = 40,
-                    topP = 0.95,
-                    temperature = if (thinkHarder) 0.2 else 0.4
-                )
-                val convConfig = ConversationConfig(
-                    samplerConfig = sampler,
-                    thinkingConfig = ThinkingConfig(enableThinking = thinkHarder)
-                )
-                val conv = activeState.engine.createConversation(convConfig)
+                val fullConvKey = conversationKey?.let {
+                    "$it|${activeState.key.modelPath}|${activeState.resolvedAccelerator}|$thinkHarder|$systemInstruction"
+                }
+                val conv: Conversation = synchronized(conversationLock) {
+                    val existing = sharedConversation
+                    if (fullConvKey != null &&
+                        existing != null &&
+                        sharedConversationKey == fullConvKey &&
+                        sharedConversationTurns < 10
+                    ) {
+                        shouldKeepConversation = true
+                        existing
+                    } else {
+                        runCatching { existing?.close() }
+                        sharedConversation = null
+                        sharedConversationKey = null
+                        sharedConversationTurns = 0
+                        val sampler = SamplerConfig(
+                            topK = 40,
+                            topP = 0.95,
+                            temperature = if (thinkHarder) 0.2 else 0.4
+                        )
+                        val convConfig = ConversationConfig(
+                            systemInstruction = systemInstruction.takeIf { it.isNotBlank() }?.let { Contents.of(Content.Text(it)) },
+                            samplerConfig = sampler,
+                            thinkingConfig = ThinkingConfig(enableThinking = thinkHarder)
+                        )
+                        val created = activeState.engine.createConversation(convConfig)
+                        if (fullConvKey != null) {
+                            sharedConversation = created
+                            sharedConversationKey = fullConvKey
+                            sharedConversationTurns = 0
+                            shouldKeepConversation = true
+                        }
+                        created
+                    }
+                }
                 conversation = conv
 
                 val contentItems = buildList<Content> {
@@ -352,7 +391,7 @@ class LiteRtLmLocalEngine(private val appContext: Context) {
                 var loggedFirstToken = false
                 Log.i(
                     TAG,
-                    "streamResponse start: promptChars=${userQuery.length}, hasImage=${image != null && activeState.supportsVision}, think=$thinkHarder"
+                    "streamResponse start: promptChars=${userQuery.length}, sysChars=${systemInstruction.length}, hasImage=${image != null && activeState.supportsVision}, reusedConv=${sharedConversationTurns > 0 && shouldKeepConversation}, think=$thinkHarder"
                 )
 
                 conv.sendMessageAsync(
@@ -400,17 +439,32 @@ class LiteRtLmLocalEngine(private val appContext: Context) {
                 )
 
                 val err = doneSignal.await()
-                if (err != null && !cancelled.get()) {
-                    close(err)
+                if (err != null) {
+                    if (shouldKeepConversation) {
+                        resetConversation()
+                    }
+                    if (!cancelled.get()) close(err)
                 } else {
+                    if (shouldKeepConversation && !cancelled.get()) {
+                        synchronized(conversationLock) {
+                            sharedConversationTurns += 1
+                        }
+                    } else if (cancelled.get() && shouldKeepConversation) {
+                        resetConversation()
+                    }
                     close()
                 }
             } catch (t: Throwable) {
+                if (shouldKeepConversation) {
+                    resetConversation()
+                }
                 if (!cancelled.get()) {
                     close(t)
                 }
             } finally {
-                runCatching { conversation?.close() }
+                if (!shouldKeepConversation) {
+                    runCatching { conversation?.close() }
+                }
                 conversation = null
             }
         }
@@ -477,6 +531,7 @@ class LiteRtLmLocalEngine(private val appContext: Context) {
                     visionBackend = visAccel?.let { buildBackend(it) },
                     audioBackend = null,
                     maxNumTokens = maxTokens,
+                    maxNumImages = if (visAccel != null) 1 else null,
                     cacheDir = cacheDir
                 )
                 candidate = Engine(cfg)
@@ -521,7 +576,7 @@ class LiteRtLmLocalEngine(private val appContext: Context) {
     }
 
     private fun encodeBitmapForVision(bitmap: Bitmap): ByteArray {
-        val maxEdge = 1024
+        val maxEdge = 512
         val scaled = if (bitmap.width > maxEdge || bitmap.height > maxEdge) {
             val scale = maxEdge.toFloat() / maxOf(bitmap.width, bitmap.height).toFloat()
             val w = (bitmap.width * scale).toInt().coerceAtLeast(1)
@@ -531,7 +586,7 @@ class LiteRtLmLocalEngine(private val appContext: Context) {
             bitmap
         }
         val baos = ByteArrayOutputStream()
-        scaled.compress(Bitmap.CompressFormat.JPEG, 92, baos)
+        scaled.compress(Bitmap.CompressFormat.JPEG, 90, baos)
         if (scaled !== bitmap) scaled.recycle()
         return baos.toByteArray()
     }
@@ -546,11 +601,24 @@ class LiteRtLmLocalEngine(private val appContext: Context) {
         private const val TAG = "KairoLiteRtLm"
         private val engineMutex = Mutex()
         private val inferenceMutex = Mutex()
+        private val conversationLock = Any()
 
         @Volatile
         private var sharedActiveEngine: ActiveEngineState? = null
+        @Volatile
+        private var sharedConversation: Conversation? = null
+        @Volatile
+        private var sharedConversationKey: String? = null
+        @Volatile
+        private var sharedConversationTurns: Int = 0
 
         private fun releaseSharedEngineLocked() {
+            synchronized(conversationLock) {
+                runCatching { sharedConversation?.close() }
+                sharedConversation = null
+                sharedConversationKey = null
+                sharedConversationTurns = 0
+            }
             val prev = sharedActiveEngine
             sharedActiveEngine = null
             if (prev != null) {
@@ -559,6 +627,12 @@ class LiteRtLmLocalEngine(private val appContext: Context) {
         }
 
         fun shutdownSharedSync() {
+            synchronized(conversationLock) {
+                runCatching { sharedConversation?.close() }
+                sharedConversation = null
+                sharedConversationKey = null
+                sharedConversationTurns = 0
+            }
             val prev = sharedActiveEngine
             sharedActiveEngine = null
             if (prev != null) {

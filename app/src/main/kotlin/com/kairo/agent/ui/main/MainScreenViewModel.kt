@@ -46,6 +46,7 @@ data class ConversationTurn(
     val actionSummary: String? = null,
     val actionSuccess: Boolean = true,
     val isStreaming: Boolean = false,
+    val stats: NerdStats? = null,
     val versions: List<String> = if (response.isNotEmpty()) listOf(response) else emptyList(),
     val selectedVersionIndex: Int = 0
 )
@@ -310,6 +311,7 @@ class MainScreenViewModel(
 
     fun startNewChat(incognito: Boolean = false) {
         activeJob?.cancel()
+        engine.resetLocalConversation()
         activeSessionId = java.util.UUID.randomUUID().toString()
         _state.update {
             it.copy(
@@ -362,6 +364,7 @@ class MainScreenViewModel(
 
     fun loadChatIntoView(record: ChatRecord) {
         activeJob?.cancel()
+        engine.resetLocalConversation()
         activeSessionId = record.id
         val loadedTurns = if (record.turns.isNotEmpty()) {
             record.turns.map { t ->
@@ -560,7 +563,10 @@ class MainScreenViewModel(
                             _state.update { state ->
                                 val updatedTurns = state.activeTurns.toMutableList()
                                 if (turnIndex in updatedTurns.indices) {
-                                    updatedTurns[turnIndex] = updatedTurns[turnIndex].copy(response = event.text)
+                                    updatedTurns[turnIndex] = updatedTurns[turnIndex].copy(
+                                        response = event.text,
+                                        stats = event.stats
+                                    )
                                 }
                                 state.copy(
                                     activeTurns = updatedTurns,
@@ -607,6 +613,7 @@ class MainScreenViewModel(
                                         actionSummary = event.actionSummary,
                                         actionSuccess = event.actionSuccess,
                                         isStreaming = false,
+                                        stats = event.stats,
                                         versions = newVersions,
                                         selectedVersionIndex = (newVersions.size - 1).coerceAtLeast(0)
                                     )

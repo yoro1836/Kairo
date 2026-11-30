@@ -78,36 +78,67 @@ class AgentRunner(
         val isLocalLiteRt = settings.backendMode == com.kairo.agent.data.EngineBackendMode.LITERT_LM ||
             (settings.backendMode == com.kairo.agent.data.EngineBackendMode.AUTO && settings.liteRtModelPath.isNotBlank())
         val explicitTool = Regex("""(?:^|\s)[/@]([a-z_]{3,})\b""").containsMatchIn(userPrompt.trim())
+        // When an image is attached (unless explicit /tool), always keep vision chat direct without tool-call wrapper
         val includeTools = !isLocalLiteRt ||
             explicitTool ||
-            route == MicroAgentRoute.TOOL_ACTION ||
-            route == MicroAgentRoute.MEMORY_QUERY
+            (image == null && (route == MicroAgentRoute.TOOL_ACTION || route == MicroAgentRoute.MEMORY_QUERY))
 
-        val initialPrompt = tools.buildAgentPrompt(
-            userMessage = routedPrompt,
-            screenText = screenText,
-            conversationHistory = conversationHistory,
-            persona = persona,
-            rootPowerMode = settings.rootPowerMode,
-            preferredLanguage = settings.preferredLanguage,
-            incognito = incognito,
-            compactForLocalNpu = isLocalLiteRt,
-            includeTools = includeTools
-        )
+        val useNativeLocalChat = isLocalLiteRt && !includeTools
+        val nativeSystemInstruction = if (useNativeLocalChat) {
+            buildString {
+                append("You are Kairo, a helpful on-device AI assistant. Reply clearly and concisely in the user's language.")
+                if (persona != AgentPersona.DEFAULT) {
+                    append(" Style: ")
+                    append(persona.instruction)
+                }
+            }
+        } else {
+            ""
+        }
+        val initialPrompt = if (useNativeLocalChat) {
+            if (!screenText.isNullOrBlank()) {
+                "Screen text:\n${screenText.take(600)}\n\n$userPrompt"
+            } else {
+                userPrompt
+            }
+        } else {
+            tools.buildAgentPrompt(
+                userMessage = routedPrompt,
+                screenText = screenText,
+                conversationHistory = conversationHistory,
+                persona = persona,
+                rootPowerMode = settings.rootPowerMode,
+                preferredLanguage = settings.preferredLanguage,
+                incognito = incognito,
+                compactForLocalNpu = isLocalLiteRt,
+                includeTools = includeTools
+            )
+        }
+        val localConversationKey = if (useNativeLocalChat) {
+            "chat_${persona.name}_${incognito}"
+        } else {
+            null
+        }
         val firstTurnRaw = StringBuilder()
 
         engine.streamResponse(
             userQuery = initialPrompt,
             image = image,
             thinkHarder = thinkHarder,
-            settings = settings
+            settings = settings,
+            systemInstruction = nativeSystemInstruction,
+            conversationKey = localConversationKey
         ).collect { chunk ->
             if (firstTokenMs == 0L) firstTokenMs = System.currentTimeMillis()
-            chunkCount += chunk.split(Regex("\\s+")).count { it.isNotEmpty() }.coerceAtLeast(1)
+            chunkCount += if (isLocalLiteRt) {
+                1
+            } else {
+                chunk.split(Regex("\\s+")).count { it.isNotEmpty() }.coerceAtLeast(1)
+            }
             firstTurnRaw.append(chunk)
             val visible = tools.stripToolCallMarkup(firstTurnRaw.toString())
             if (visible.isNotEmpty() && !tools.hasToolCall(firstTurnRaw.toString())) {
-                emit(AgentStreamEvent.PartialText(visible, computeStats(startMs, firstTokenMs, chunkCount)))
+                emit(AgentStreamEvent.PartialText(visible, computeStats(startMs, firstTokenMs, chunkCount, sampleProcessRam = false)))
             }
         }
 
@@ -126,7 +157,7 @@ class AgentRunner(
                     finalText = clean,
                     actionSummary = memSummary,
                     actionSuccess = true,
-                    stats = computeStats(startMs, firstTokenMs, chunkCount)
+                    stats = computeStats(startMs, firstTokenMs, chunkCount, sampleProcessRam = true)
                 )
             )
             return@flow
@@ -228,18 +259,31 @@ class AgentRunner(
         )
     }
 
-    private fun computeStats(startMs: Long, firstTokenMs: Long, tokens: Int): NerdStats {
+    private fun computeStats(
+        startMs: Long,
+        firstTokenMs: Long,
+        tokens: Int,
+        sampleProcessRam: Boolean = false
+    ): NerdStats {
         val now = System.currentTimeMillis()
-        val elapsedSec = ((now - startMs).coerceAtLeast(1L)) / 1000f
         val ttft = if (firstTokenMs > 0L) (firstTokenMs - startMs).coerceAtLeast(0L) else 0L
-        val rt = Runtime.getRuntime()
-        val ramMb = (rt.totalMemory() - rt.freeMemory()) / (1024L * 1024L)
+        val decodeMs = if (firstTokenMs > 0L) (now - firstTokenMs).coerceAtLeast(100L) else (now - startMs).coerceAtLeast(100L)
+        val decodeSec = decodeMs / 1000f
+        if (sampleProcessRam || lastCachedRamMb <= 0L) {
+            val pssMb = runCatching { android.os.Debug.getPss() / 1024L }.getOrDefault(0L)
+            val rt = Runtime.getRuntime()
+            val jvmMb = (rt.totalMemory() - rt.freeMemory()) / (1024L * 1024L)
+            lastCachedRamMb = if (pssMb > 0L) pssMb else jvmMb
+        }
         return NerdStats(
-            tokensPerSec = tokens / elapsedSec,
+            tokensPerSec = tokens / decodeSec,
             ttftMs = ttft,
-            ramUsedMb = ramMb
+            ramUsedMb = lastCachedRamMb
         )
     }
+
+    @Volatile
+    private var lastCachedRamMb: Long = 0L
 
     private fun classifyIntent(prompt: String, hasScreenText: Boolean): MicroAgentRoute {
         val lower = prompt.lowercase()

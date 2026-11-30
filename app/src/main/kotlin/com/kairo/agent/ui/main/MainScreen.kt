@@ -337,7 +337,7 @@ fun MainScreen(
         ActivityResultContracts.PickVisualMedia()
     ) { uri ->
         if (uri != null) {
-            attachedImage = ScreenContextHolder.decodeBitmapFromUri(context, uri)
+            attachedImage = ScreenContextHolder.decodeBitmapFromUri(context, uri, maxDimension = 512)
         }
     }
 
@@ -1170,8 +1170,9 @@ internal fun MainScreenContent(
                             }
                         } else if (state.settings.showNerdStats && state.nerdStats != null && state.nerdStats.tokensPerSec > 0f) {
                             Surface(color = GeminiChipBg, shape = RoundedCornerShape(50)) {
+                                val ttftSec = state.nerdStats.ttftMs / 1000f
                                 Text(
-                                    text = "${"%.1f".format(state.nerdStats.tokensPerSec)} tok/s • ${state.nerdStats.ramUsedMb}MB",
+                                    text = "${"%.1f".format(state.nerdStats.tokensPerSec)} t/s • ${"%.1f".format(ttftSec)}s",
                                     color = GeminiAccentBlue,
                                     style = MaterialTheme.typography.labelSmall,
                                     maxLines = 1,
@@ -1400,6 +1401,7 @@ internal fun MainScreenContent(
                                         ConversationTurnItem(
                                             turn = turn,
                                             sparkleModifier = sparkleModifier,
+                                            showNerdStats = state.settings.showNerdStats,
                                             onSpeak = { onSpeakResponse(turn.response) },
                                             onRegenerate = { onRegenerateTurn(idx) },
                                             onSelectVersion = { ver -> onSelectTurnVersion(idx, ver) },
@@ -2437,6 +2439,7 @@ private fun DrawerMenuRow(
 private fun ConversationTurnItem(
     turn: ConversationTurn,
     sparkleModifier: Modifier = Modifier,
+    showNerdStats: Boolean = false,
     onSpeak: () -> Unit = {},
     onRegenerate: () -> Unit = {},
     onSelectVersion: (Int) -> Unit = {},
@@ -2607,6 +2610,19 @@ private fun ConversationTurnItem(
                                 modifier = Modifier.size(18.dp)
                             )
                         }
+                    }
+                    if (showNerdStats && turn.stats != null && turn.stats.tokensPerSec > 0f) {
+                        val s = turn.stats
+                        val ttftText = if (s.ttftMs >= 1000L) "${"%.2f".format(s.ttftMs / 1000f)}s" else "${s.ttftMs}ms"
+                        val ramText = if (s.ramUsedMb > 0L) " • ${s.ramUsedMb} MB" else ""
+                        Text(
+                            text = "⚡ ${"%.1f".format(s.tokensPerSec)} tok/s • TTFT $ttftText$ramText",
+                            color = GeminiTextSecondary.copy(alpha = 0.78f),
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(top = 2.dp, start = 4.dp)
+                        )
                     }
                 }
             }
