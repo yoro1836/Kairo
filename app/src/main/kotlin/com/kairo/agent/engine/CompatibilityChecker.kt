@@ -26,15 +26,16 @@ data class CompatibilityReport(
     val items: List<CompatibilityCheckItem>,
     val aiCoreReady: Boolean,
     val localServerReady: Boolean,
+    val liteRtLocalReady: Boolean = false,
     val healthConnectGranted: Boolean = false,
     val socAllowlisted: Boolean = false,
     val socName: String = ""
 ) {
-    val allCorePassed: Boolean get() = aiCoreReady || localServerReady || socAllowlisted
+    val allCorePassed: Boolean get() = aiCoreReady || localServerReady || liteRtLocalReady || socAllowlisted
 }
 
 /**
- * Checks device readiness (Android version, RAM, AICore, Local HTTP model endpoint,
+ * Checks device readiness (Android version, RAM, AICore, LiteRT-LM NPU, Local HTTP model endpoint,
  * permissions, and root availability) for the Setup & Compatibility sheet.
  */
 class CompatibilityChecker(private val context: Context) {
@@ -43,7 +44,8 @@ class CompatibilityChecker(private val context: Context) {
 
     suspend fun runChecks(
         aiCoreAvailability: ModelAvailability,
-        localEndpointUrl: String
+        localEndpointUrl: String,
+        liteRtModelPath: String = ""
     ): CompatibilityReport = withContext(Dispatchers.IO) {
         val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
         val memInfo = ActivityManager.MemoryInfo()
@@ -52,6 +54,10 @@ class CompatibilityChecker(private val context: Context) {
 
         val localReachable = probeLocalEndpoint(localEndpointUrl)
         val aiCoreOk = aiCoreAvailability == ModelAvailability.AVAILABLE
+        val nativeLibDir = context.applicationInfo.nativeLibraryDir
+        val npuDispatchPresent = java.io.File(nativeLibDir, "libLiteRtDispatch_Samsung.so").exists()
+        val selectedModelFile = liteRtModelPath.takeIf { it.isNotBlank() }?.let { java.io.File(it) }
+        val liteRtOk = selectedModelFile != null && selectedModelFile.isFile && selectedModelFile.canRead()
         val micOk = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         val locationOk = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
             ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
@@ -69,6 +75,16 @@ class CompatibilityChecker(private val context: Context) {
                 passed = socOk
             ),
             CompatibilityCheckItem(
+                label = "LiteRT-LM On-Device NPU",
+                detail = when {
+                    liteRtOk && npuDispatchPresent -> "Samsung NPU dispatch ready • ${selectedModelFile!!.name}"
+                    liteRtOk -> "Model ready (${selectedModelFile!!.name})"
+                    npuDispatchPresent -> "Samsung Exynos NPU dispatch ready (import a .litertlm model)"
+                    else -> "No .litertlm model selected"
+                },
+                passed = liteRtOk || npuDispatchPresent
+            ),
+            CompatibilityCheckItem(
                 label = "Android OS & RAM",
                 detail = "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) • ${"%.1f".format(totalRamGb)} GB RAM",
                 passed = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
@@ -79,7 +95,7 @@ class CompatibilityChecker(private val context: Context) {
                     ModelAvailability.AVAILABLE -> "Available on-device"
                     ModelAvailability.DOWNLOADABLE -> "Model downloadable in AICore"
                     ModelAvailability.DOWNLOADING -> "Downloading..."
-                    else -> "Not available (use Local Endpoint or Bypass)"
+                    else -> "Not available (use LiteRT-LM NPU or Local Endpoint)"
                 },
                 passed = aiCoreOk
             ),
@@ -119,6 +135,7 @@ class CompatibilityChecker(private val context: Context) {
             items = items,
             aiCoreReady = aiCoreOk,
             localServerReady = localReachable,
+            liteRtLocalReady = liteRtOk,
             healthConnectGranted = healthOk,
             socAllowlisted = socOk,
             socName = socInfo

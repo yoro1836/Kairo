@@ -1,6 +1,7 @@
 package com.kairo.agent.ui.main
 
 import android.graphics.Bitmap
+import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.google.mlkit.genai.common.DownloadStatus
@@ -13,12 +14,16 @@ import com.kairo.agent.data.AgentSettings
 import com.kairo.agent.data.AgentSettingsStore
 import com.kairo.agent.data.ChatHistoryStore
 import com.kairo.agent.data.ChatRecord
+import com.kairo.agent.data.EngineBackendMode
+import com.kairo.agent.data.LocalAccelerator
 import com.kairo.agent.data.MemoryItem
 import com.kairo.agent.data.MemoryStore
 import com.kairo.agent.engine.AiCoreModelOption
 import com.kairo.agent.engine.CompatibilityChecker
 import com.kairo.agent.engine.CompatibilityReport
 import com.kairo.agent.engine.GemmaAssistantEngine
+import com.kairo.agent.engine.LiteRtLmModelUtils
+import com.kairo.agent.engine.LiteRtLocalModel
 import com.kairo.agent.engine.ModelAvailability
 import com.kairo.agent.update.GitHubReleaseNote
 import com.kairo.agent.update.UpdateCheckResult
@@ -54,6 +59,9 @@ data class PendingToolConfirmation(
 data class GemmAHomeState(
     val availability: ModelAvailability = ModelAvailability.CHECKING,
     val availableAiCoreModels: List<AiCoreModelOption> = emptyList(),
+    val localLiteRtModels: List<LiteRtLocalModel> = emptyList(),
+    val isImportingModel: Boolean = false,
+    val importProgressLabel: String? = null,
     val downloadProgressBytes: Long = 0L,
     val totalDownloadBytes: Long = 0L,
     val isWarmingUp: Boolean = false,
@@ -112,11 +120,73 @@ class MainScreenViewModel(
     }
 
     fun updateSettings(newSettings: AgentSettings) {
-        val profileChanged = newSettings.aiCoreModelProfile != _state.value.settings.aiCoreModelProfile
+        val prev = _state.value.settings
+        val needsRefresh = newSettings.aiCoreModelProfile != prev.aiCoreModelProfile ||
+            newSettings.backendMode != prev.backendMode ||
+            newSettings.liteRtModelPath != prev.liteRtModelPath ||
+            newSettings.liteRtAccelerator != prev.liteRtAccelerator
         settingsStore?.save(newSettings)
         _state.update { it.copy(settings = newSettings) }
-        if (profileChanged) {
+        if (needsRefresh) {
             refreshStatus()
+        }
+    }
+
+    fun selectLocalLiteRtModel(modelPath: String) {
+        val updated = _state.value.settings.copy(
+            backendMode = EngineBackendMode.LITERT_LM,
+            liteRtModelPath = modelPath
+        )
+        updateSettings(updated)
+    }
+
+    fun selectLocalAccelerator(accelerator: LocalAccelerator) {
+        updateSettings(_state.value.settings.copy(liteRtAccelerator = accelerator))
+    }
+
+    fun importLocalLiteRtModel(uri: Uri) {
+        if (_state.value.isImportingModel) return
+        viewModelScope.launch {
+            _state.update {
+                it.copy(
+                    isImportingModel = true,
+                    importProgressLabel = "Importing .litertlm model...",
+                    statusDetail = "Copying model into Kairo storage..."
+                )
+            }
+            val result = engine.importLocalLiteRtModel(uri) { copied, total ->
+                val label = if (total > 0L) {
+                    val pct = ((copied * 100L) / total).coerceIn(0L, 100L)
+                    "Importing... $pct% (${LiteRtLmModelUtils.formatFileSize(copied)} / ${LiteRtLmModelUtils.formatFileSize(total)})"
+                } else {
+                    "Importing... ${LiteRtLmModelUtils.formatFileSize(copied)}"
+                }
+                _state.update { it.copy(importProgressLabel = label) }
+            }
+            result.onSuccess { imported ->
+                val updatedSettings = _state.value.settings.copy(
+                    backendMode = EngineBackendMode.LITERT_LM,
+                    liteRtModelPath = imported.path
+                )
+                settingsStore?.save(updatedSettings)
+                _state.update {
+                    it.copy(
+                        settings = updatedSettings,
+                        isImportingModel = false,
+                        importProgressLabel = null,
+                        statusDetail = "Imported ${imported.displayName} (${LiteRtLmModelUtils.formatFileSize(imported.sizeBytes)})"
+                    )
+                }
+                refreshStatus()
+            }.onFailure { err ->
+                _state.update {
+                    it.copy(
+                        isImportingModel = false,
+                        importProgressLabel = null,
+                        statusDetail = err.localizedMessage ?: "Failed to import .litertlm model."
+                    )
+                }
+            }
         }
     }
 
@@ -127,7 +197,8 @@ class MainScreenViewModel(
             val currentAvailability = _state.value.availability
             val report = checker.runChecks(
                 aiCoreAvailability = currentAvailability,
-                localEndpointUrl = _state.value.settings.localEndpointUrl
+                localEndpointUrl = _state.value.settings.localEndpointUrl,
+                liteRtModelPath = _state.value.settings.liteRtModelPath
             )
             _state.update {
                 it.copy(
@@ -542,11 +613,34 @@ class MainScreenViewModel(
     fun refreshStatus() {
         viewModelScope.launch {
             _state.update { it.copy(availability = ModelAvailability.CHECKING, statusDetail = null) }
+            val currentSettings = _state.value.settings
+            val localModels = engine.discoverLocalLiteRtModels(currentSettings.liteRtModelPath)
+            val resolvedPath = currentSettings.liteRtModelPath.ifBlank {
+                localModels.firstOrNull()?.path.orEmpty()
+            }
+            if (resolvedPath.isNotBlank() && resolvedPath != currentSettings.liteRtModelPath) {
+                val updated = currentSettings.copy(liteRtModelPath = resolvedPath)
+                settingsStore?.save(updated)
+                _state.update { it.copy(settings = updated) }
+            }
+
+            val localReady = resolvedPath.isNotBlank() && engine.isLocalLiteRtModelReady(resolvedPath)
             val profile = _state.value.settings.aiCoreModelProfile
             val models = engine.discoverAiCoreModels()
-            val status = engine.queryAvailability(profile)
-            _state.update { it.copy(availability = status, availableAiCoreModels = models) }
-            if (status == ModelAvailability.AVAILABLE) {
+            val aiCoreStatus = engine.queryAvailability(profile)
+            val effectiveStatus = when (_state.value.settings.backendMode) {
+                EngineBackendMode.LITERT_LM -> if (localReady) ModelAvailability.AVAILABLE else ModelAvailability.UNAVAILABLE
+                EngineBackendMode.AUTO -> if (aiCoreStatus == ModelAvailability.AVAILABLE || localReady) ModelAvailability.AVAILABLE else aiCoreStatus
+                else -> aiCoreStatus
+            }
+            _state.update {
+                it.copy(
+                    availability = effectiveStatus,
+                    availableAiCoreModels = models,
+                    localLiteRtModels = localModels
+                )
+            }
+            if (_state.value.settings.backendMode != EngineBackendMode.LITERT_LM && aiCoreStatus == ModelAvailability.AVAILABLE) {
                 engine.warmupModel(profile)
             }
             runCompatibilityChecks()
@@ -608,8 +702,30 @@ class MainScreenViewModel(
 
     fun warmupModel() {
         viewModelScope.launch {
+            val s = _state.value.settings
+            val useLiteRt = s.backendMode == EngineBackendMode.LITERT_LM ||
+                (s.backendMode == EngineBackendMode.AUTO && s.liteRtModelPath.isNotBlank() && engine.isLocalLiteRtModelReady(s.liteRtModelPath))
+            if (useLiteRt && s.liteRtModelPath.isNotBlank()) {
+                _state.update {
+                    it.copy(
+                        isWarmingUp = true,
+                        statusDetail = "Loading ${LiteRtLmModelUtils.formatModelDisplayName(s.liteRtModelPath)} on ${s.liteRtAccelerator.shortLabel}..."
+                    )
+                }
+                val res = engine.warmupLocalLiteRtModel(s.liteRtModelPath, s.liteRtAccelerator)
+                _state.update {
+                    it.copy(
+                        isWarmingUp = false,
+                        statusDetail = res.fold(
+                            onSuccess = { msg -> msg },
+                            onFailure = { err -> "Warmup failed: ${err.localizedMessage}" }
+                        )
+                    )
+                }
+                return@launch
+            }
             _state.update { it.copy(isWarmingUp = true, statusDetail = "Warming up Gemma 4 in AICore...") }
-            engine.warmupModel(_state.value.settings.aiCoreModelProfile)
+            engine.warmupModel(s.aiCoreModelProfile)
             _state.update { it.copy(isWarmingUp = false, statusDetail = "Model warmed up and ready.") }
         }
     }

@@ -1,0 +1,497 @@
+package com.kairo.agent.engine
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.net.Uri
+import android.os.Environment
+import android.provider.OpenableColumns
+import android.util.Log
+import com.google.ai.edge.litertlm.Backend
+import com.google.ai.edge.litertlm.Content
+import com.google.ai.edge.litertlm.Contents
+import com.google.ai.edge.litertlm.Conversation
+import com.google.ai.edge.litertlm.ConversationConfig
+import com.google.ai.edge.litertlm.Engine
+import com.google.ai.edge.litertlm.EngineConfig
+import com.google.ai.edge.litertlm.Message
+import com.google.ai.edge.litertlm.MessageCallback
+import com.google.ai.edge.litertlm.ModelInfo
+import com.google.ai.edge.litertlm.SamplerConfig
+import com.google.ai.edge.litertlm.ThinkingConfig
+import com.kairo.agent.data.LocalAccelerator
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.util.concurrent.atomic.AtomicBoolean
+
+data class LiteRtLocalModel(
+    val path: String,
+    val displayName: String,
+    val sizeBytes: Long,
+    val supportsVision: Boolean = false,
+    val supportsAudio: Boolean = false,
+    val maxContextTokens: Int = 2048
+)
+
+/**
+ * Pure-Kotlin helper utilities for LiteRT-LM model naming, vision backend routing,
+ * and thinking-tag sanitization (unit-tested on JVM).
+ */
+object LiteRtLmModelUtils {
+    private val THINK_BLOCK_REGEX = Regex("<think>[\\s\\S]*?</think>\\s*", RegexOption.IGNORE_CASE)
+    private val UNCLOSED_THINK_REGEX = Regex("<think>[\\s\\S]*$", RegexOption.IGNORE_CASE)
+
+    fun isSupportedModelFile(fileName: String): Boolean {
+        val lower = fileName.lowercase()
+        return lower.endsWith(".litertlm") || lower.endsWith(".task")
+    }
+
+    fun formatModelDisplayName(path: String): String {
+        val name = File(path).name
+        if (name.isBlank()) return "Local LiteRT-LM Model"
+        return name
+            .removeSuffix(".litertlm")
+            .removeSuffix(".task")
+            .replace('_', ' ')
+            .trim()
+    }
+
+    fun resolveVisionAccelerator(
+        modelSupportsVision: Boolean,
+        preferredAccelerator: LocalAccelerator
+    ): LocalAccelerator? {
+        if (!modelSupportsVision) return null
+        return preferredAccelerator
+    }
+
+    fun sanitizeStreamChunk(accumulated: String, includeThinking: Boolean): String {
+        if (includeThinking) return accumulated
+        val withoutClosed = THINK_BLOCK_REGEX.replace(accumulated, "")
+        return UNCLOSED_THINK_REGEX.replace(withoutClosed, "")
+    }
+
+    fun formatFileSize(bytes: Long): String {
+        if (bytes <= 0L) return "0 B"
+        val gb = bytes / (1024.0 * 1024.0 * 1024.0)
+        if (gb >= 1.0) return "%.2f GB".format(gb)
+        val mb = bytes / (1024.0 * 1024.0)
+        return "%.0f MB".format(mb)
+    }
+}
+
+/**
+ * Embedded LiteRT-LM (0.20.0) on-device inference engine with Exynos 2400 NPU (ENN),
+ * GPU, and multi-threaded CPU XNNPACK support, including multimodal VisionEncoder execution.
+ *
+ * Uses a process-wide cached [Engine] instance guarded by a [Mutex] so MainActivity and
+ * AssistantOverlayActivity share one NPU ENN session without exceeding Exynos SysMMU DVA limits.
+ */
+class LiteRtLmLocalEngine(private val appContext: Context) {
+
+    private data class LoadedEngineKey(
+        val modelPath: String,
+        val accelerator: LocalAccelerator,
+        val maxTokens: Int
+    )
+
+    private data class ActiveEngineState(
+        val key: LoadedEngineKey,
+        val engine: Engine,
+        val supportsVision: Boolean,
+        val resolvedAccelerator: LocalAccelerator
+    )
+
+    fun modelsDir(): File {
+        val base = appContext.getExternalFilesDir("models") ?: File(appContext.filesDir, "models")
+        if (!base.exists()) base.mkdirs()
+        return base
+    }
+
+    suspend fun discoverModels(extraSelectedPath: String = ""): List<LiteRtLocalModel> = withContext(Dispatchers.IO) {
+        val candidates = linkedMapOf<String, File>()
+
+        fun scanDir(dir: File?) {
+            if (dir == null || !dir.isDirectory) return
+            dir.listFiles()?.forEach { f ->
+                if (f.isFile && f.canRead() && f.length() > 1_000_000L && LiteRtLmModelUtils.isSupportedModelFile(f.name)) {
+                    candidates[f.absolutePath] = f
+                }
+            }
+        }
+
+        scanDir(modelsDir())
+        runCatching {
+            val downloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+            scanDir(downloads)
+            scanDir(File(downloads, "models"))
+        }
+
+        if (extraSelectedPath.isNotBlank()) {
+            val f = File(extraSelectedPath)
+            if (f.isFile && f.canRead()) {
+                candidates[f.absolutePath] = f
+            }
+        }
+
+        candidates.values
+            .sortedByDescending { it.lastModified() }
+            .map { file -> inspectModelFile(file) }
+    }
+
+    fun inspectModelFile(file: File): LiteRtLocalModel {
+        var supportsVision = false
+        var supportsAudio = false
+        var maxCtx = 2048
+        runCatching {
+            ModelInfo.from(file.absolutePath).use { info ->
+                val mod = info.inputModalities()
+                supportsVision = mod.vision
+                supportsAudio = mod.audio
+                val ctx = info.maxContextTokens()
+                if (ctx > 0) maxCtx = ctx
+            }
+        }.onFailure { err ->
+            Log.w(TAG, "ModelInfo inspection skipped for ${file.name}: ${err.message}")
+            // Heuristic fallback from filename if native metadata probe fails on host/old format
+            val lower = file.name.lowercase()
+            if (lower.contains("-vl") || lower.contains("_vl") || lower.contains("vision")) {
+                supportsVision = true
+            }
+        }
+        return LiteRtLocalModel(
+            path = file.absolutePath,
+            displayName = LiteRtLmModelUtils.formatModelDisplayName(file.absolutePath),
+            sizeBytes = file.length(),
+            supportsVision = supportsVision,
+            supportsAudio = supportsAudio,
+            maxContextTokens = maxCtx
+        )
+    }
+
+    suspend fun importModelFromUri(
+        uri: Uri,
+        onProgress: (copiedBytes: Long, totalBytes: Long) -> Unit = { _, _ -> }
+    ): Result<LiteRtLocalModel> = withContext(Dispatchers.IO) {
+        runCatching {
+            var fileName = "imported_model.litertlm"
+            var totalBytes = -1L
+            appContext.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                if (cursor.moveToFirst()) {
+                    if (nameIdx >= 0) {
+                        val queried = cursor.getString(nameIdx)
+                        if (!queried.isNullOrBlank()) fileName = queried
+                    }
+                    if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                        totalBytes = cursor.getLong(sizeIdx)
+                    }
+                }
+            }
+            if (!LiteRtLmModelUtils.isSupportedModelFile(fileName)) {
+                fileName = "$fileName.litertlm"
+            }
+            val safeName = fileName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+            val destFile = File(modelsDir(), safeName)
+            val tmpFile = File(modelsDir(), "$safeName.part")
+
+            appContext.contentResolver.openInputStream(uri)?.use { input ->
+                FileOutputStream(tmpFile).use { output ->
+                    val buffer = ByteArray(1024 * 1024)
+                    var copied = 0L
+                    var read: Int
+                    while (input.read(buffer).also { read = it } != -1) {
+                        output.write(buffer, 0, read)
+                        copied += read
+                        onProgress(copied, totalBytes)
+                    }
+                    output.fd.sync()
+                }
+            } ?: throw IllegalStateException("Unable to open selected model file.")
+
+            if (destFile.exists()) destFile.delete()
+            if (!tmpFile.renameTo(destFile)) {
+                tmpFile.copyTo(destFile, overwrite = true)
+                tmpFile.delete()
+            }
+            inspectModelFile(destFile)
+        }
+    }
+
+    suspend fun isModelReady(modelPath: String): Boolean = withContext(Dispatchers.IO) {
+        if (modelPath.isBlank()) return@withContext false
+        val file = File(modelPath)
+        file.isFile && file.canRead() && file.length() > 1_000_000L
+    }
+
+    suspend fun warmup(modelPath: String, accelerator: LocalAccelerator): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val active = ensureEngineLoaded(modelPath, accelerator)
+            val visionTag = if (active.supportsVision) " + Vision" else ""
+            "Ready on ${active.resolvedAccelerator.shortLabel}$visionTag (${LiteRtLmModelUtils.formatModelDisplayName(modelPath)})"
+        }
+    }
+
+    fun streamResponse(
+        modelPath: String,
+        accelerator: LocalAccelerator,
+        userQuery: String,
+        image: Bitmap? = null,
+        thinkHarder: Boolean = false
+    ): Flow<String> = callbackFlow {
+        if (modelPath.isBlank()) {
+            close(IllegalStateException("No local .litertlm model selected. Open the Model menu to pick or import an Exynos NPU .litertlm model."))
+            return@callbackFlow
+        }
+
+        val cancelled = AtomicBoolean(false)
+        var conversation: Conversation? = null
+
+        val activeState = try {
+            ensureEngineLoaded(modelPath, accelerator)
+        } catch (t: Throwable) {
+            close(
+                IllegalStateException(
+                    "Failed to initialize LiteRT-LM (${accelerator.shortLabel}) for ${File(modelPath).name}: ${t.message}",
+                    t
+                )
+            )
+            return@callbackFlow
+        }
+
+        inferenceMutex.withLock {
+            if (cancelled.get()) {
+                close()
+                return@withLock
+            }
+            try {
+                val sampler = SamplerConfig(
+                    topK = 40,
+                    topP = 0.95,
+                    temperature = if (thinkHarder) 0.2 else 0.4
+                )
+                val convConfig = ConversationConfig(
+                    samplerConfig = sampler,
+                    thinkingConfig = ThinkingConfig(enableThinking = thinkHarder)
+                )
+                val conv = activeState.engine.createConversation(convConfig)
+                conversation = conv
+
+                val contentItems = buildList<Content> {
+                    if (image != null && activeState.supportsVision) {
+                        val bytes = encodeBitmapForVision(image)
+                        add(Content.ImageBytes(bytes))
+                    }
+                    add(Content.Text(userQuery))
+                }
+                val contents = Contents.of(contentItems)
+
+                val doneSignal = kotlinx.coroutines.CompletableDeferred<Throwable?>()
+                val rawBuffer = StringBuilder()
+                var lastEmitted = ""
+
+                conv.sendMessageAsync(
+                    contents = contents,
+                    callback = object : MessageCallback {
+                        override fun onMessage(message: Message) {
+                            if (cancelled.get()) return
+                            val delta = extractMessageText(message)
+                            if (delta.isNotEmpty()) {
+                                rawBuffer.append(delta)
+                                val visible = LiteRtLmModelUtils.sanitizeStreamChunk(
+                                    accumulated = rawBuffer.toString(),
+                                    includeThinking = thinkHarder
+                                )
+                                if (visible.length > lastEmitted.length && visible.startsWith(lastEmitted)) {
+                                    val newSlice = visible.substring(lastEmitted.length)
+                                    lastEmitted = visible
+                                    if (newSlice.isNotEmpty()) trySend(newSlice)
+                                } else if (visible != lastEmitted && visible.isNotEmpty()) {
+                                    // Rare edge case when a closing </think> tag cleans earlier text
+                                    lastEmitted = visible
+                                    trySend(visible)
+                                }
+                            }
+                        }
+
+                        override fun onDone() {
+                            doneSignal.complete(null)
+                        }
+
+                        override fun onError(throwable: Throwable) {
+                            doneSignal.complete(throwable)
+                        }
+                    },
+                    thinkingConfig = ThinkingConfig(enableThinking = thinkHarder)
+                )
+
+                val err = doneSignal.await()
+                if (err != null && !cancelled.get()) {
+                    close(err)
+                } else {
+                    close()
+                }
+            } catch (t: Throwable) {
+                if (!cancelled.get()) {
+                    close(t)
+                }
+            } finally {
+                runCatching { conversation?.close() }
+                conversation = null
+            }
+        }
+
+        awaitClose {
+            cancelled.set(true)
+            runCatching { conversation?.cancelProcess() }
+        }
+    }.flowOn(Dispatchers.IO)
+
+    private suspend fun ensureEngineLoaded(
+        modelPath: String,
+        requestedAccelerator: LocalAccelerator
+    ): ActiveEngineState = engineMutex.withLock {
+        val file = File(modelPath)
+        if (!file.isFile || !file.canRead()) {
+            throw IllegalStateException("Model file not found or unreadable: $modelPath")
+        }
+
+        val info = inspectModelFile(file)
+        val maxTokens = info.maxContextTokens.coerceIn(512, 4096)
+        val key = LoadedEngineKey(file.absolutePath, requestedAccelerator, maxTokens)
+
+        val current = sharedActiveEngine
+        if (current != null && current.key == key && current.engine.isInitialized()) {
+            return@withLock current
+        }
+
+        // Release any previous NPU/ENN model BEFORE opening the new one to stay inside 2 GiB SysMMU DVA!
+        releaseSharedEngineLocked()
+
+        val nativeLibDir = appContext.applicationInfo.nativeLibraryDir
+        val cacheDir = File(appContext.cacheDir, "litertlm_cache").apply { mkdirs() }.absolutePath
+
+        fun buildBackend(accel: LocalAccelerator): Backend = when (accel) {
+            LocalAccelerator.NPU -> Backend.NPU(nativeLibDir)
+            LocalAccelerator.GPU -> Backend.GPU()
+            LocalAccelerator.CPU -> Backend.CPU(threadCount = 6)
+        }
+
+        val visionAccel = LiteRtLmModelUtils.resolveVisionAccelerator(info.supportsVision, requestedAccelerator)
+
+        // Primary attempt with requested accelerator (e.g. Exynos 2400 NPU for both decoder + vision)
+        val attempts = buildList {
+            add(requestedAccelerator to visionAccel)
+            // If vision NPU init fails on an uncompiled vision encoder, retry decoder on NPU + vision on CPU
+            if (requestedAccelerator == LocalAccelerator.NPU && info.supportsVision) {
+                add(LocalAccelerator.NPU to LocalAccelerator.CPU)
+            }
+            // Final safe fallback to 6-thread CPU if NPU dispatch is unavailable on a non-Exynos device
+            if (requestedAccelerator != LocalAccelerator.CPU) {
+                add(LocalAccelerator.CPU to if (info.supportsVision) LocalAccelerator.CPU else null)
+            }
+        }
+
+        var lastError: Throwable? = null
+        for ((mainAccel, visAccel) in attempts) {
+            var candidate: Engine? = null
+            try {
+                Log.i(
+                    TAG,
+                    "Initializing LiteRT-LM: model=${file.name}, main=$mainAccel, vision=$visAccel, nativeLibDir=$nativeLibDir"
+                )
+                val cfg = EngineConfig(
+                    modelPath = file.absolutePath,
+                    backend = buildBackend(mainAccel),
+                    visionBackend = visAccel?.let { buildBackend(it) },
+                    audioBackend = null,
+                    maxNumTokens = maxTokens,
+                    cacheDir = cacheDir
+                )
+                candidate = Engine(cfg)
+                candidate.initialize()
+                val loaded = ActiveEngineState(
+                    key = key,
+                    engine = candidate,
+                    supportsVision = info.supportsVision,
+                    resolvedAccelerator = mainAccel
+                )
+                sharedActiveEngine = loaded
+                return@withLock loaded
+            } catch (t: Throwable) {
+                Log.w(TAG, "LiteRT-LM init failed for main=$mainAccel vision=$visAccel: ${t.message}", t)
+                runCatching { candidate?.close() }
+                lastError = t
+            }
+        }
+
+        throw lastError ?: IllegalStateException("Failed to initialize LiteRT-LM engine.")
+    }
+
+    private fun extractMessageText(message: Message): String {
+        val parts = message.contents.contents
+        if (parts.isEmpty()) return ""
+        return buildString {
+            for (part in parts) {
+                if (part is Content.Text) {
+                    append(part.text)
+                }
+            }
+        }
+    }
+
+    private fun encodeBitmapForVision(bitmap: Bitmap): ByteArray {
+        val maxEdge = 1024
+        val scaled = if (bitmap.width > maxEdge || bitmap.height > maxEdge) {
+            val scale = maxEdge.toFloat() / maxOf(bitmap.width, bitmap.height).toFloat()
+            val w = (bitmap.width * scale).toInt().coerceAtLeast(1)
+            val h = (bitmap.height * scale).toInt().coerceAtLeast(1)
+            Bitmap.createScaledBitmap(bitmap, w, h, true)
+        } else {
+            bitmap
+        }
+        val baos = ByteArrayOutputStream()
+        scaled.compress(Bitmap.CompressFormat.JPEG, 92, baos)
+        if (scaled !== bitmap) scaled.recycle()
+        return baos.toByteArray()
+    }
+
+    suspend fun release() {
+        engineMutex.withLock {
+            releaseSharedEngineLocked()
+        }
+    }
+
+    companion object {
+        private const val TAG = "KairoLiteRtLm"
+        private val engineMutex = Mutex()
+        private val inferenceMutex = Mutex()
+
+        @Volatile
+        private var sharedActiveEngine: ActiveEngineState? = null
+
+        private fun releaseSharedEngineLocked() {
+            val prev = sharedActiveEngine
+            sharedActiveEngine = null
+            if (prev != null) {
+                runCatching { prev.engine.close() }
+            }
+        }
+
+        fun shutdownSharedSync() {
+            val prev = sharedActiveEngine
+            sharedActiveEngine = null
+            if (prev != null) {
+                runCatching { prev.engine.close() }
+            }
+        }
+    }
+}

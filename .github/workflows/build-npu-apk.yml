@@ -1,0 +1,57 @@
+name: Build Exynos NPU APK
+
+on:
+  push:
+    branches: [feat/litertlm-exynos-npu]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: npu-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 27
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 27
+
+      - name: Set up Gradle (with build cache)
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: false
+
+      - name: Prepare NPU native libs
+        run: ./scripts/prepare_npu_libs.sh
+
+      - name: Build debug APK
+        env:
+          GH_PACKAGES_USER: ${{ secrets.GH_PACKAGES_USER }}
+          GH_PACKAGES_TOKEN: ${{ secrets.GH_PACKAGES_TOKEN }}
+        run: |
+          chmod +x gradlew
+          ./gradlew --build-cache --parallel testDebugUnitTest assembleDebug --no-daemon
+
+      - name: Publish APK (release npu-latest)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          APK=$(ls app/build/outputs/apk/debug/*.apk | head -1)
+          cp "$APK" Kairo-exynos2400-npu-debug.apk
+          gh release delete npu-latest -y --cleanup-tag || true
+          gh release create npu-latest Kairo-exynos2400-npu-debug.apk --target "$GITHUB_SHA" \
+            --title "Kairo Exynos 2400 NPU (${GITHUB_SHA::7})" --notes "LiteRT-LM + Samsung ENN dispatch (E9945)" --prerelease
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Kairo-npu-debug-apk
+          path: app/build/outputs/apk/debug/*.apk

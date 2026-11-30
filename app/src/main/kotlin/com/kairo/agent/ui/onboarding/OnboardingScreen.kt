@@ -5,6 +5,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -411,9 +412,13 @@ fun OnboardingScreen(
                                 }
 
                                 Text(stringResource(R.string.setup_backend_mode), color = AccentBlue, style = MaterialTheme.typography.labelLarge)
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Row(
+                                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
                                     listOf(
                                         EngineBackendMode.AUTO to stringResource(R.string.setup_backend_auto),
+                                        EngineBackendMode.LITERT_LM to "LiteRT-LM NPU",
                                         EngineBackendMode.AICORE to stringResource(R.string.setup_backend_aicore),
                                         EngineBackendMode.LOCAL_HTTP to stringResource(R.string.setup_backend_local)
                                     ).forEach { (mode, label) ->
@@ -425,7 +430,7 @@ fun OnboardingScreen(
                                     }
                                 }
 
-                                if (settings.backendMode != EngineBackendMode.LOCAL_HTTP) {
+                                if (settings.backendMode == EngineBackendMode.AICORE || settings.backendMode == EngineBackendMode.AUTO) {
                                     Text(stringResource(R.string.setup_aicore_model), color = AccentBlue, style = MaterialTheme.typography.labelLarge)
                                     val availableOptions = availableAiCoreModels.filter {
                                         it.availability == ModelAvailability.AVAILABLE || it.availability == ModelAvailability.DOWNLOADABLE

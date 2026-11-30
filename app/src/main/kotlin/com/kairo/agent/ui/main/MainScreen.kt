@@ -236,11 +236,19 @@ fun MainScreen(
             agentTools = AndroidAgentTools(context, memoryStore),
             settingsStore = AgentSettingsStore(context),
             compatibilityChecker = CompatibilityChecker(context),
-            updateChecker = UpdateChecker(context)
+            updateChecker = UpdateChecker(context),
+            engine = com.kairo.agent.engine.GemmaAssistantEngine(context)
         )
     }
     val state by viewModel.state.collectAsStateWithLifecycle()
     val wakeWordRunning by WakeWordService.isRunning.collectAsStateWithLifecycle()
+    val pickLiteRtModelLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.importLocalLiteRtModel(uri)
+        }
+    }
 
     val voiceController = remember(context) {
         VoiceController(context) { spoken ->
@@ -487,6 +495,9 @@ fun MainScreen(
                     context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
                 },
                 onOpenAssistantSettings = { openDefaultAssistantSettings(context) },
+                onSelectLocalLiteRtModel = { path -> viewModel.selectLocalLiteRtModel(path) },
+                onSelectLocalAccelerator = { accel -> viewModel.selectLocalAccelerator(accel) },
+                onImportLocalLiteRtModel = { pickLiteRtModelLauncher.launch(arrayOf("*/*")) },
                 modifier = modifier
             )
         }
@@ -537,6 +548,9 @@ internal fun MainScreenContent(
     onGrantHealthConnect: () -> Unit = {},
     onOpenNotificationAccess: () -> Unit = {},
     onOpenAssistantSettings: () -> Unit,
+    onSelectLocalLiteRtModel: (String) -> Unit = {},
+    onSelectLocalAccelerator: (com.kairo.agent.data.LocalAccelerator) -> Unit = {},
+    onImportLocalLiteRtModel: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
@@ -1065,9 +1079,21 @@ internal fun MainScreenContent(
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             val modelSubtitle = when (state.settings.backendMode) {
+                                com.kairo.agent.data.EngineBackendMode.LITERT_LM -> {
+                                    val modelName = if (state.settings.liteRtModelPath.isNotBlank()) {
+                                        com.kairo.agent.engine.LiteRtLmModelUtils.formatModelDisplayName(state.settings.liteRtModelPath)
+                                    } else {
+                                        "Select .litertlm"
+                                    }
+                                    "${state.settings.liteRtAccelerator.shortLabel} • $modelName"
+                                }
                                 com.kairo.agent.data.EngineBackendMode.CLOUD_AI -> "Cloud • ${state.settings.cloudModelName}"
                                 com.kairo.agent.data.EngineBackendMode.LOCAL_HTTP -> state.settings.localModelName
-                                else -> "Gemma 4"
+                                else -> if (state.settings.liteRtModelPath.isNotBlank() && state.availableAiCoreModels.none { it.availability == ModelAvailability.AVAILABLE }) {
+                                    "${state.settings.liteRtAccelerator.shortLabel} • ${com.kairo.agent.engine.LiteRtLmModelUtils.formatModelDisplayName(state.settings.liteRtModelPath)}"
+                                } else {
+                                    "Gemma 4"
+                                }
                             }
                             Text("Kairo", color = GeminiTextPrimary, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Medium)
                             Text(modelSubtitle, color = GeminiTextSecondary, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -1629,9 +1655,17 @@ internal fun MainScreenContent(
             ) {
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                     val headerTitle = when (state.settings.backendMode) {
+                        com.kairo.agent.data.EngineBackendMode.LITERT_LM -> {
+                            val name = if (state.settings.liteRtModelPath.isNotBlank()) {
+                                com.kairo.agent.engine.LiteRtLmModelUtils.formatModelDisplayName(state.settings.liteRtModelPath)
+                            } else {
+                                "LiteRT-LM"
+                            }
+                            "Kairo • ${state.settings.liteRtAccelerator.shortLabel} ($name)"
+                        }
                         com.kairo.agent.data.EngineBackendMode.CLOUD_AI -> "Kairo • Cloud (${state.settings.cloudModelName})"
                         com.kairo.agent.data.EngineBackendMode.LOCAL_HTTP -> "Kairo • ${state.settings.localModelName}"
-                        else -> "Kairo • Powered by Gemma 4"
+                        else -> "Kairo • On-Device AI"
                     }
                     Text(headerTitle, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
                     TextButton(onClick = onRefreshStatus) { Text(stringResource(R.string.refresh), color = GeminiAccentBlue) }
@@ -1651,18 +1685,26 @@ internal fun MainScreenContent(
                 }
 
                 val statusText = when {
+                    state.isImportingModel -> state.importProgressLabel ?: "Importing .litertlm model..."
+                    state.settings.backendMode == com.kairo.agent.data.EngineBackendMode.LITERT_LM -> {
+                        if (state.settings.liteRtModelPath.isNotBlank()) {
+                            "LiteRT-LM ${state.settings.liteRtAccelerator.shortLabel} • ${com.kairo.agent.engine.LiteRtLmModelUtils.formatModelDisplayName(state.settings.liteRtModelPath)}"
+                        } else {
+                            "Import or select a .litertlm model below"
+                        }
+                    }
                     state.settings.backendMode == com.kairo.agent.data.EngineBackendMode.CLOUD_AI -> "Using external Cloud AI (${state.settings.cloudEndpointUrl})"
                     state.settings.backendMode == com.kairo.agent.data.EngineBackendMode.LOCAL_HTTP -> "Using Local HTTP (${state.settings.localEndpointUrl})"
                     state.settings.bypassCompatibility -> "Bypass Mode active (${state.settings.backendMode.name})"
-                    state.availability == ModelAvailability.CHECKING -> "Checking AICore availability..."
-                    state.availability == ModelAvailability.AVAILABLE -> "Gemma 4 is ready on-device"
+                    state.availability == ModelAvailability.CHECKING -> "Checking on-device engines..."
+                    state.availability == ModelAvailability.AVAILABLE -> state.statusDetail ?: "On-device model is ready"
                     state.availability == ModelAvailability.DOWNLOADABLE -> "Gemma 4 is ready to download"
                     state.availability == ModelAvailability.DOWNLOADING -> "Downloading Gemma 4..."
-                    else -> "AICore unavailable (tap Settings)"
+                    else -> "No active model (import .litertlm or configure Settings)"
                 }
 
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    if (state.availability == ModelAvailability.CHECKING || state.isWarmingUp) {
+                    if (state.availability == ModelAvailability.CHECKING || state.isWarmingUp || state.isImportingModel) {
                         CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
                     }
                     Text(statusText, color = GeminiTextPrimary)
@@ -1670,6 +1712,104 @@ internal fun MainScreenContent(
 
                 if (state.availability == ModelAvailability.DOWNLOADING && state.totalDownloadBytes > 0L) {
                     LinearProgressIndicator(progress = { (state.downloadProgressBytes.toFloat() / state.totalDownloadBytes.toFloat()).coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
+                }
+
+                // Embedded LiteRT-LM (Exynos NPU / GPU / CPU) Model Selector & Importer
+                Text("LiteRT-LM On-Device NPU (.litertlm)", color = GeminiAccentBlue, style = MaterialTheme.typography.labelLarge)
+                Surface(
+                    color = Color(0xFF141619),
+                    shape = kairoCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            listOf(
+                                EngineBackendMode.LITERT_LM to "LiteRT-LM NPU",
+                                EngineBackendMode.AUTO to "Auto",
+                                EngineBackendMode.AICORE to "AICore",
+                                EngineBackendMode.LOCAL_HTTP to "Local HTTP"
+                            ).forEach { (mode, label) ->
+                                FilterChip(
+                                    selected = state.settings.backendMode == mode,
+                                    onClick = { onUpdateSettings(state.settings.copy(backendMode = mode)) },
+                                    label = { Text(label, style = MaterialTheme.typography.labelSmall) }
+                                )
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            com.kairo.agent.data.LocalAccelerator.entries.forEach { accel ->
+                                FilterChip(
+                                    selected = state.settings.liteRtAccelerator == accel,
+                                    onClick = { onSelectLocalAccelerator(accel) },
+                                    label = { Text(accel.shortLabel, style = MaterialTheme.typography.labelSmall) }
+                                )
+                            }
+                        }
+
+                        if (state.localLiteRtModels.isEmpty()) {
+                            Text(
+                                "No .litertlm models found yet. Tap Import to pick an Exynos 2400 NPU .litertlm model (e.g. LFM3-VL-2B or Gemma 4 E2B).",
+                                color = GeminiTextSecondary,
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        } else {
+                            state.localLiteRtModels.forEach { localModel ->
+                                val isSelected = state.settings.liteRtModelPath == localModel.path &&
+                                    (state.settings.backendMode == EngineBackendMode.LITERT_LM || state.settings.backendMode == EngineBackendMode.AUTO)
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(kairoCornerShape(12.dp))
+                                        .background(if (isSelected) Color(0xFF1E2A45) else Color.Transparent)
+                                        .clickable { onSelectLocalLiteRtModel(localModel.path) }
+                                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            localModel.displayName,
+                                            color = GeminiTextPrimary,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        val badges = buildList {
+                                            add(com.kairo.agent.engine.LiteRtLmModelUtils.formatFileSize(localModel.sizeBytes))
+                                            if (localModel.supportsVision) add("Vision")
+                                            add("ctx ${localModel.maxContextTokens}")
+                                        }.joinToString(" • ")
+                                        Text(
+                                            badges,
+                                            color = if (localModel.supportsVision) Color(0xFF81C784) else GeminiTextSecondary,
+                                            style = MaterialTheme.typography.labelSmall
+                                        )
+                                    }
+                                    if (isSelected) {
+                                        Icon(Icons.Default.CheckCircle, contentDescription = null, tint = GeminiAccentBlue, modifier = Modifier.size(18.dp))
+                                    }
+                                }
+                            }
+                        }
+
+                        FilledTonalButton(
+                            onClick = onImportLocalLiteRtModel,
+                            enabled = !state.isImportingModel,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text(if (state.isImportingModel) (state.importProgressLabel ?: "Importing...") else "Import .litertlm Model")
+                        }
+                    }
                 }
 
                 // AICore Model Selector (Auto + discovered Stable/Preview Fast/Full models)

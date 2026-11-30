@@ -1,19 +1,46 @@
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import java.util.Properties
+
 plugins {
   alias(libs.plugins.android.application)
   alias(libs.plugins.compose.compiler)
   alias(libs.plugins.kotlin.serialization)
 }
 
+val hasGithubPackagesAuth: Boolean = run {
+  val envToken = System.getenv("GH_PACKAGES_TOKEN").orEmpty()
+  if (envToken.isNotBlank()) return@run true
+  val props = Properties()
+  listOf(".config/kairo/github.properties", ".config/twidget/github.properties")
+    .map { File(System.getProperty("user.home"), it) }
+    .firstOrNull { it.isFile }
+    ?.inputStream()
+    ?.use { props.load(it) }
+  props.getProperty("ghAccessToken", "").isNotBlank()
+}
+
+val resolvedCompileSdk: Int = run {
+  val sdkDir = System.getenv("ANDROID_HOME")
+    ?: System.getenv("ANDROID_SDK_ROOT")
+    ?: rootProject.file("local.properties").takeIf { it.isFile }?.let { f ->
+      Properties().apply { f.inputStream().use { load(it) } }.getProperty("sdk.dir")
+    }
+  if (sdkDir != null && File(sdkDir, "platforms/android-37").isDirectory) 37 else 36
+}
+
 android {
   namespace = "com.kairo.agent"
-  compileSdk = 37
+  compileSdk = resolvedCompileSdk
   defaultConfig {
     applicationId = "com.kairo.agent"
     minSdk = 26
     targetSdk = 36
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-    versionCode = 31
-    versionName = "1.4.1"
+    versionCode = 32
+    versionName = "1.4.2-npu"
+    ndk {
+      abiFilters += listOf("arm64-v8a")
+    }
   }
 
   buildTypes {
@@ -35,6 +62,16 @@ android {
   }
 
   packaging {
+    jniLibs {
+      // Required so Samsung Exynos ENN / LiteRT dispatch loads .so from applicationInfo.nativeLibraryDir
+      useLegacyPackaging = true
+      pickFirsts += listOf(
+        "**/libLiteRt.so",
+        "**/libLiteRtDispatch_Samsung.so",
+        "**/libLiteRtClGlAccelerator.so",
+        "**/liblitertlm_jni.so"
+      )
+    }
     resources {
       excludes += "/META-INF/{AL2.0,LGPL2.1}"
     }
@@ -42,51 +79,70 @@ android {
 }
 
 kotlin {
-  jvmToolchain(17)
+  compilerOptions {
+    jvmTarget.set(JvmTarget.JVM_17)
+  }
 }
 
 // SESL retains AndroidX class names. Resolve one implementation of each View module.
 // Compose Material and the app's window theme remain stock; native controls are plugin-gated.
-configurations.configureEach {
-  exclude(group = "androidx.core", module = "core")
-  exclude(group = "androidx.core", module = "core-ktx")
-  exclude(group = "androidx.customview", module = "customview")
-  exclude(group = "androidx.coordinatorlayout", module = "coordinatorlayout")
-  exclude(group = "androidx.drawerlayout", module = "drawerlayout")
-  exclude(group = "androidx.viewpager2", module = "viewpager2")
-  exclude(group = "androidx.viewpager", module = "viewpager")
-  exclude(group = "androidx.appcompat", module = "appcompat")
-  exclude(group = "androidx.fragment", module = "fragment")
-  exclude(group = "androidx.fragment", module = "fragment-ktx")
-  exclude(group = "androidx.preference", module = "preference")
-  exclude(group = "androidx.recyclerview", module = "recyclerview")
-  exclude(group = "androidx.swiperefreshlayout", module = "swiperefreshlayout")
-  exclude(group = "androidx.slidingpanelayout", module = "slidingpanelayout")
-  exclude(group = "sesl.androidx.core", module = "core-ktx")
+if (hasGithubPackagesAuth) {
+  configurations.configureEach {
+    exclude(group = "androidx.core", module = "core")
+    exclude(group = "androidx.core", module = "core-ktx")
+    exclude(group = "androidx.customview", module = "customview")
+    exclude(group = "androidx.coordinatorlayout", module = "coordinatorlayout")
+    exclude(group = "androidx.drawerlayout", module = "drawerlayout")
+    exclude(group = "androidx.viewpager2", module = "viewpager2")
+    exclude(group = "androidx.viewpager", module = "viewpager")
+    exclude(group = "androidx.appcompat", module = "appcompat")
+    exclude(group = "androidx.fragment", module = "fragment")
+    exclude(group = "androidx.fragment", module = "fragment-ktx")
+    exclude(group = "androidx.preference", module = "preference")
+    exclude(group = "androidx.recyclerview", module = "recyclerview")
+    exclude(group = "androidx.swiperefreshlayout", module = "swiperefreshlayout")
+    exclude(group = "androidx.slidingpanelayout", module = "slidingpanelayout")
+    exclude(group = "sesl.androidx.core", module = "core-ktx")
+  }
+} else {
+  configurations.configureEach {
+    exclude(group = "androidx.appcompat", module = "appcompat")
+    exclude(group = "androidx.appcompat", module = "appcompat-resources")
+  }
 }
 
 dependencies {
   implementation(libs.oneui.icons)
-  implementation(libs.sesl.appcompat)
-  implementation(libs.sesl.core)
-  constraints {
+  if (hasGithubPackagesAuth) {
     implementation(libs.sesl.appcompat)
-    implementation(libs.sesl.coordinatorlayout)
     implementation(libs.sesl.core)
-    implementation(libs.sesl.customview)
-    implementation(libs.sesl.drawerlayout)
-    implementation(libs.sesl.fragment)
-    implementation(libs.sesl.indexscroll)
-    implementation(libs.sesl.material)
-    implementation(libs.sesl.picker.app)
-    implementation(libs.sesl.picker.basic)
-    implementation(libs.sesl.picker.color)
-    implementation(libs.sesl.preference)
-    implementation(libs.sesl.recyclerview)
-    implementation(libs.sesl.slidingpanelayout)
-    implementation(libs.sesl.swiperefreshlayout)
-    implementation(libs.sesl.viewpager)
-    implementation(libs.sesl.viewpager2)
+    constraints {
+      implementation(libs.sesl.appcompat)
+      implementation(libs.sesl.coordinatorlayout)
+      implementation(libs.sesl.core)
+      implementation(libs.sesl.customview)
+      implementation(libs.sesl.drawerlayout)
+      implementation(libs.sesl.fragment)
+      implementation(libs.sesl.indexscroll)
+      implementation(libs.sesl.material)
+      implementation(libs.sesl.picker.app)
+      implementation(libs.sesl.picker.basic)
+      implementation(libs.sesl.picker.color)
+      implementation(libs.sesl.preference)
+      implementation(libs.sesl.recyclerview)
+      implementation(libs.sesl.slidingpanelayout)
+      implementation(libs.sesl.swiperefreshlayout)
+      implementation(libs.sesl.viewpager)
+      implementation(libs.sesl.viewpager2)
+    }
+  } else {
+    implementation(libs.oneui.sesl.appcompat) {
+      exclude(group = "io.github.oneuiproject.sesl", module = "core")
+      exclude(group = "io.github.oneuiproject.sesl", module = "customview")
+      exclude(group = "io.github.oneuiproject.sesl", module = "fragment")
+      exclude(group = "io.github.oneuiproject.sesl", module = "viewpager")
+    }
+    implementation(libs.androidx.core.ktx)
   }
 
   val composeBom = platform(libs.androidx.compose.bom)
@@ -107,7 +163,8 @@ dependencies {
   implementation(libs.androidx.compose.material3)
   implementation(libs.androidx.compose.material.icons.extended)
 
-  // On-Device GenAI (AICore / Gemma 4) & Health Connect
+  // On-Device GenAI (AICore / Gemma 4), Embedded LiteRT-LM (Exynos NPU + Vision) & Health Connect
+  implementation(libs.google.ai.edge.litertlm)
   implementation(libs.google.mlkit.genai.prompt)
   implementation(libs.androidx.health.connect)
   // Tooling

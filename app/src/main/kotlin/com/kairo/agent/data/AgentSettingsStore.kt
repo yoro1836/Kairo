@@ -4,9 +4,16 @@ import android.content.Context
 
 enum class EngineBackendMode {
     AUTO,
+    LITERT_LM,
     AICORE,
     LOCAL_HTTP,
     CLOUD_AI
+}
+
+enum class LocalAccelerator(val shortLabel: String, val label: String) {
+    NPU("NPU", "Exynos / Flagship NPU"),
+    GPU("GPU", "On-Device GPU"),
+    CPU("CPU", "Multi-Thread CPU")
 }
 
 enum class AiCoreModelProfile(val label: String) {
@@ -25,6 +32,8 @@ data class AgentSettings(
     val miniModeOverlay: Boolean = false,
     val backendMode: EngineBackendMode = EngineBackendMode.AUTO,
     val aiCoreModelProfile: AiCoreModelProfile = AiCoreModelProfile.AUTO,
+    val liteRtModelPath: String = "",
+    val liteRtAccelerator: LocalAccelerator = LocalAccelerator.NPU,
     val localEndpointUrl: String = "http://127.0.0.1:8080/v1/chat/completions",
     val localModelName: String = "gemma-4",
     val cloudEndpointUrl: String = "https://api.openai.com/v1/chat/completions",
@@ -55,6 +64,10 @@ class AgentSettingsStore(context: Context) {
         aiCoreModelProfile = runCatching {
             AiCoreModelProfile.valueOf(prefs.getString(KEY_AICORE_PROFILE, AiCoreModelProfile.AUTO.name) ?: AiCoreModelProfile.AUTO.name)
         }.getOrDefault(AiCoreModelProfile.AUTO),
+        liteRtModelPath = prefs.getString(KEY_LITERT_MODEL_PATH, "") ?: "",
+        liteRtAccelerator = runCatching {
+            LocalAccelerator.valueOf(prefs.getString(KEY_LITERT_ACCEL, LocalAccelerator.NPU.name) ?: LocalAccelerator.NPU.name)
+        }.getOrDefault(LocalAccelerator.NPU),
         localEndpointUrl = prefs.getString(KEY_LOCAL_URL, "http://127.0.0.1:8080/v1/chat/completions")
             ?: "http://127.0.0.1:8080/v1/chat/completions",
         localModelName = prefs.getString(KEY_LOCAL_MODEL, "gemma-4") ?: "gemma-4",
@@ -78,6 +91,8 @@ class AgentSettingsStore(context: Context) {
             .putBoolean(KEY_MINI_MODE, settings.miniModeOverlay)
             .putString(KEY_BACKEND, settings.backendMode.name)
             .putString(KEY_AICORE_PROFILE, settings.aiCoreModelProfile.name)
+            .putString(KEY_LITERT_MODEL_PATH, settings.liteRtModelPath)
+            .putString(KEY_LITERT_ACCEL, settings.liteRtAccelerator.name)
             .putString(KEY_LOCAL_URL, settings.localEndpointUrl)
             .putString(KEY_LOCAL_MODEL, settings.localModelName)
             .putString(KEY_CLOUD_URL, settings.cloudEndpointUrl)
@@ -99,6 +114,8 @@ class AgentSettingsStore(context: Context) {
         const val KEY_MINI_MODE = "mini_mode_overlay"
         const val KEY_BACKEND = "backend_mode"
         const val KEY_AICORE_PROFILE = "aicore_model_profile"
+        const val KEY_LITERT_MODEL_PATH = "litert_model_path"
+        const val KEY_LITERT_ACCEL = "litert_accelerator"
         const val KEY_LOCAL_URL = "local_endpoint_url"
         const val KEY_LOCAL_MODEL = "local_model_name"
         const val KEY_CLOUD_URL = "cloud_endpoint_url"

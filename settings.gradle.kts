@@ -7,6 +7,7 @@ pluginManagement {
         includeGroupByRegex("com\\.google.*")
       }
     }
+    maven("https://maven-central.storage-download.googleapis.com/maven2/")
     mavenCentral()
     gradlePluginPortal()
   }
@@ -22,6 +23,7 @@ dependencyResolutionManagement {
         includeGroupByRegex("com\\.google.*")
       }
     }
+    maven("https://maven-central.storage-download.googleapis.com/maven2/")
     mavenCentral()
     maven("https://maven.pkg.github.com/tribalfs/*") {
       content { includeGroupByRegex("sesl\\..*") }
@@ -37,10 +39,6 @@ dependencyResolutionManagement {
       }
     }
   }
-}
-
-plugins {
-  id("org.gradle.toolchains.foojay-resolver-convention") version "1.0.0"
 }
 
 rootProject.name = "GemmA"

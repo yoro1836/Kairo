@@ -46,7 +46,9 @@ object LocaleHelper {
             }
         }
         runCatching {
-            AppCompatDelegate.setApplicationLocales(LocaleListCompat.forLanguageTags(langCode))
+            val locales = LocaleListCompat.forLanguageTags(langCode)
+            val method = AppCompatDelegate::class.java.getMethod("setApplicationLocales", LocaleListCompat::class.java)
+            method.invoke(null, locales)
         }
 
         val config = Configuration(context.resources.configuration)

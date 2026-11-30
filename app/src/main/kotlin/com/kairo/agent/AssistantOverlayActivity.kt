@@ -43,7 +43,7 @@ class AssistantOverlayActivity : ComponentActivity() {
         super.attachBaseContext(com.kairo.agent.data.LocaleHelper.wrapContext(newBase))
     }
 
-    private val engine by lazy { GemmaAssistantEngine() }
+    private val engine by lazy { GemmaAssistantEngine(this) }
     private val agentTools by lazy { AndroidAgentTools(this) }
     private val agentRunner by lazy { AgentRunner(engine, agentTools) }
     private val chatHistory by lazy { ChatHistoryStore(this) }
@@ -106,20 +106,27 @@ class AssistantOverlayActivity : ComponentActivity() {
         applyInitialExtras(intent)
 
         lifecycleScope.launch {
+            if (settings.backendMode == com.kairo.agent.data.EngineBackendMode.LITERT_LM) {
+                val ready = engine.isLocalLiteRtModelReady(settings.liteRtModelPath)
+                statusMessage = if (ready) null else "Select a .litertlm model in Kairo first."
+                return@launch
+            }
             if (!settings.bypassCompatibility) {
+                val localReady = settings.backendMode == com.kairo.agent.data.EngineBackendMode.AUTO &&
+                    engine.isLocalLiteRtModelReady(settings.liteRtModelPath)
                 when (engine.queryAvailability(settings.aiCoreModelProfile)) {
                     ModelAvailability.AVAILABLE -> {
                         statusMessage = null
                         engine.warmupModel(settings.aiCoreModelProfile)
                     }
                     ModelAvailability.DOWNLOADABLE -> {
-                        statusMessage = "Gemma 4 is ready to download. Open Kairo to download it first."
+                        statusMessage = if (localReady) null else "Gemma 4 is ready to download. Open Kairo to download it first."
                     }
                     ModelAvailability.DOWNLOADING -> {
-                        statusMessage = "Gemma 4 model is currently downloading via AICore..."
+                        statusMessage = if (localReady) null else "Gemma 4 model is currently downloading via AICore..."
                     }
                     ModelAvailability.UNAVAILABLE, ModelAvailability.CHECKING -> {
-                        statusMessage = "AICore unavailable. Use Setup & Compatibility to enable Local Endpoint or Bypass."
+                        statusMessage = if (localReady) null else "AICore unavailable. Use LiteRT-LM NPU or Local Endpoint in Kairo."
                     }
                 }
             }

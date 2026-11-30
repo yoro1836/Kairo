@@ -1,6 +1,8 @@
 package com.kairo.agent.engine
 
+import android.content.Context
 import android.graphics.Bitmap
+import android.net.Uri
 import android.util.Base64
 import com.google.mlkit.genai.common.DownloadStatus
 import com.google.mlkit.genai.common.FeatureStatus
@@ -17,6 +19,7 @@ import com.google.mlkit.genai.prompt.modelConfig
 import com.kairo.agent.data.AgentSettings
 import com.kairo.agent.data.AiCoreModelProfile
 import com.kairo.agent.data.EngineBackendMode
+import com.kairo.agent.data.LocalAccelerator
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
@@ -48,12 +51,36 @@ data class AiCoreModelOption(
 
 /**
  * Unified local inference engine supporting:
- * 1) Android AICore (Gemma 4 / Gemini Nano via ML Kit GenAI Prompt API, across Stable & Preview Fast/Full models)
- * 2) Local OpenAI-compatible HTTP endpoint (for non-AICore devices running local models like llama.cpp / Ollama)
+ * 1) Embedded LiteRT-LM (0.20.0) on Exynos 2400 NPU / GPU / CPU with VisionEncoder multimodal support
+ * 2) Android AICore (Gemma 4 / Gemini Nano via ML Kit GenAI Prompt API, across Stable & Preview Fast/Full models)
+ * 3) Local OpenAI-compatible HTTP endpoint (for local servers like llama.cpp / Ollama)
+ * 4) Optional Cloud OpenAI-compatible endpoint
  */
-class GemmaAssistantEngine {
+class GemmaAssistantEngine(context: Context? = null) {
 
+    private val liteRtEngine: LiteRtLmLocalEngine? = context?.applicationContext?.let { LiteRtLmLocalEngine(it) }
     private val clients = ConcurrentHashMap<AiCoreModelProfile, GenerativeModel>()
+
+    suspend fun discoverLocalLiteRtModels(selectedPath: String = ""): List<LiteRtLocalModel> {
+        return liteRtEngine?.discoverModels(selectedPath).orEmpty()
+    }
+
+    suspend fun importLocalLiteRtModel(
+        uri: Uri,
+        onProgress: (copiedBytes: Long, totalBytes: Long) -> Unit = { _, _ -> }
+    ): Result<LiteRtLocalModel> {
+        val local = liteRtEngine ?: return Result.failure(IllegalStateException("Local LiteRT-LM engine requires Android Context."))
+        return local.importModelFromUri(uri, onProgress)
+    }
+
+    suspend fun isLocalLiteRtModelReady(modelPath: String): Boolean {
+        return liteRtEngine?.isModelReady(modelPath) == true
+    }
+
+    suspend fun warmupLocalLiteRtModel(modelPath: String, accelerator: LocalAccelerator): Result<String> {
+        val local = liteRtEngine ?: return Result.failure(IllegalStateException("Local LiteRT-LM engine requires Android Context."))
+        return local.warmup(modelPath, accelerator)
+    }
 
     private fun getOrCreateClient(profile: AiCoreModelProfile): GenerativeModel {
         return clients.getOrPut(profile) {
@@ -199,6 +226,19 @@ class GemmaAssistantEngine {
         thinkHarder: Boolean = false,
         settings: AgentSettings = AgentSettings()
     ): Flow<String> {
+        if (settings.backendMode == EngineBackendMode.LITERT_LM) {
+            val local = liteRtEngine ?: return flow {
+                throw IllegalStateException("LiteRT-LM NPU engine is unavailable (missing Android Context).")
+            }
+            return local.streamResponse(
+                modelPath = settings.liteRtModelPath,
+                accelerator = settings.liteRtAccelerator,
+                userQuery = userQuery,
+                image = image,
+                thinkHarder = thinkHarder
+            )
+        }
+
         if (settings.backendMode == EngineBackendMode.CLOUD_AI) {
             return streamFromLocalHttp(
                 userQuery = userQuery,
@@ -212,7 +252,7 @@ class GemmaAssistantEngine {
 
         val useLocalHttp = when (settings.backendMode) {
             EngineBackendMode.LOCAL_HTTP -> true
-            EngineBackendMode.AICORE, EngineBackendMode.CLOUD_AI -> false
+            EngineBackendMode.AICORE, EngineBackendMode.CLOUD_AI, EngineBackendMode.LITERT_LM -> false
             EngineBackendMode.AUTO -> false // handled dynamically below
         }
 
@@ -227,13 +267,34 @@ class GemmaAssistantEngine {
         }
 
         return callbackFlow {
+            // In AUTO mode, prefer an explicitly selected local LiteRT-LM NPU model if AICore is unavailable
             val (activeClient, status) = resolveClient(
                 profile = settings.aiCoreModelProfile,
                 thinkHarder = thinkHarder
             )
 
             if (settings.backendMode == EngineBackendMode.AUTO && status != FeatureStatus.AVAILABLE) {
-                // Fallback to local HTTP endpoint if AICore isn't available on this device
+                val local = liteRtEngine
+                if (local != null && settings.liteRtModelPath.isNotBlank() && local.isModelReady(settings.liteRtModelPath)) {
+                    val npuJob = launch {
+                        try {
+                            local.streamResponse(
+                                modelPath = settings.liteRtModelPath,
+                                accelerator = settings.liteRtAccelerator,
+                                userQuery = userQuery,
+                                image = image,
+                                thinkHarder = thinkHarder
+                            ).collect { trySend(it) }
+                            close()
+                        } catch (t: Throwable) {
+                            close(t)
+                        }
+                    }
+                    awaitClose { npuJob.cancel() }
+                    return@callbackFlow
+                }
+
+                // Fallback to local HTTP endpoint if neither AICore nor a local .litertlm model is available
                 val localJob = launch {
                     try {
                         streamFromLocalHttp(
