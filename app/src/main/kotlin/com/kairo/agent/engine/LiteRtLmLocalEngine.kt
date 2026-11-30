@@ -301,6 +301,13 @@ class LiteRtLmLocalEngine(private val appContext: Context) {
                 val rawBuffer = StringBuilder()
                 var lastEmitted = ""
 
+                val reqStartMs = System.currentTimeMillis()
+                var loggedFirstToken = false
+                Log.i(
+                    TAG,
+                    "streamResponse start: promptChars=${userQuery.length}, hasImage=${image != null && activeState.supportsVision}, think=$thinkHarder"
+                )
+
                 conv.sendMessageAsync(
                     contents = contents,
                     callback = object : MessageCallback {
@@ -308,6 +315,10 @@ class LiteRtLmLocalEngine(private val appContext: Context) {
                             if (cancelled.get()) return
                             val delta = extractMessageText(message)
                             if (delta.isNotEmpty()) {
+                                if (!loggedFirstToken) {
+                                    loggedFirstToken = true
+                                    Log.i(TAG, "streamResponse first token in ${System.currentTimeMillis() - reqStartMs} ms")
+                                }
                                 rawBuffer.append(delta)
                                 val visible = LiteRtLmModelUtils.sanitizeStreamChunk(
                                     accumulated = rawBuffer.toString(),
@@ -326,10 +337,15 @@ class LiteRtLmLocalEngine(private val appContext: Context) {
                         }
 
                         override fun onDone() {
+                            Log.i(
+                                TAG,
+                                "streamResponse done: chars=${rawBuffer.length} in ${System.currentTimeMillis() - reqStartMs} ms"
+                            )
                             doneSignal.complete(null)
                         }
 
                         override fun onError(throwable: Throwable) {
+                            Log.w(TAG, "streamResponse error after ${System.currentTimeMillis() - reqStartMs} ms: ${throwable.message}", throwable)
                             doneSignal.complete(throwable)
                         }
                     },

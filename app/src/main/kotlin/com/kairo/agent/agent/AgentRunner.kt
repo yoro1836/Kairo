@@ -75,6 +75,14 @@ class AgentRunner(
             baseRoutedPrompt
         }
 
+        val isLocalLiteRt = settings.backendMode == com.kairo.agent.data.EngineBackendMode.LITERT_LM ||
+            (settings.backendMode == com.kairo.agent.data.EngineBackendMode.AUTO && settings.liteRtModelPath.isNotBlank())
+        val explicitTool = Regex("""(?:^|\s)[/@]([a-z_]{3,})\b""").containsMatchIn(userPrompt.trim())
+        val includeTools = !isLocalLiteRt ||
+            explicitTool ||
+            route == MicroAgentRoute.TOOL_ACTION ||
+            route == MicroAgentRoute.MEMORY_QUERY
+
         val initialPrompt = tools.buildAgentPrompt(
             userMessage = routedPrompt,
             screenText = screenText,
@@ -82,7 +90,9 @@ class AgentRunner(
             persona = persona,
             rootPowerMode = settings.rootPowerMode,
             preferredLanguage = settings.preferredLanguage,
-            incognito = incognito
+            incognito = incognito,
+            compactForLocalNpu = isLocalLiteRt,
+            includeTools = includeTools
         )
         val firstTurnRaw = StringBuilder()
 
@@ -234,9 +244,21 @@ class AgentRunner(
     private fun classifyIntent(prompt: String, hasScreenText: Boolean): MicroAgentRoute {
         val lower = prompt.lowercase()
         return when {
-            lower.containsAny("copied", "clipboard", "earlier", "remember", "forgot") -> MicroAgentRoute.MEMORY_QUERY
-            lower.containsAny("summarize", "summary", "tldr", "tl;dr", "catch up") || hasScreenText -> MicroAgentRoute.SUMMARIZE
-            lower.containsAny("call ", "text ", "open ", "alarm", "timer", "calculate", "python", "weather", "search", "time") -> MicroAgentRoute.TOOL_ACTION
+            lower.containsAny(
+                "copied", "clipboard", "earlier", "remember", "forgot",
+                "클립보드", "기억", "메모리"
+            ) -> MicroAgentRoute.MEMORY_QUERY
+            lower.containsAny(
+                "summarize", "summary", "tldr", "tl;dr", "catch up", "요약"
+            ) || hasScreenText -> MicroAgentRoute.SUMMARIZE
+            lower.containsAny(
+                "call ", "text ", "open ", "alarm", "timer", "calculate", "python", "weather",
+                "search", "time", "flashlight", "volume", "brightness", "battery", "notification",
+                "calendar", "note", "spotify", "youtube", "whatsapp", "email", "setting",
+                "알람", "타이머", "전화", "문자", "날씨", "검색", "열어", "실행", "손전등",
+                "볼륨", "소리", "밝기", "배터리", "알림", "일정", "캘린더", "메모", "계산",
+                "몇 시", "현재 시간", "위치", "유튜브", "지도"
+            ) -> MicroAgentRoute.TOOL_ACTION
             else -> MicroAgentRoute.GENERAL
         }
     }

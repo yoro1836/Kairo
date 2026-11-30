@@ -95,14 +95,65 @@ class AndroidAgentTools(
         persona: AgentPersona = AgentPersona.DEFAULT,
         rootPowerMode: Boolean = false,
         preferredLanguage: String = "en",
-        incognito: Boolean = false
+        incognito: Boolean = false,
+        compactForLocalNpu: Boolean = false,
+        includeTools: Boolean = true
     ): String = buildString {
+        if (compactForLocalNpu && !includeTools) {
+            appendLine("You are Kairo, a helpful on-device AI assistant. Reply clearly and concisely in the user's language.")
+            if (persona != AgentPersona.DEFAULT) {
+                appendLine("Style: ${persona.instruction}")
+            }
+            if (!screenText.isNullOrBlank()) {
+                appendLine("Screen text:")
+                appendLine(screenText.take(800))
+            }
+            if (conversationHistory.isNotEmpty()) {
+                conversationHistory.takeLast(3).forEach { (prevUser, prevAssistant) ->
+                    appendLine("User: ${prevUser.take(240)}")
+                    if (prevAssistant.isNotBlank()) {
+                        appendLine("Assistant: ${prevAssistant.take(300)}")
+                    }
+                }
+            }
+            append("User: ")
+            append(userMessage)
+            return@buildString
+        }
+
+        if (compactForLocalNpu && includeTools) {
+            appendLine("You are Kairo, an on-device Android AI agent. Reply in the user's language.")
+            appendLine("Context: ${currentTimeString()}, ${batteryContextString()}.")
+            if (!screenText.isNullOrBlank()) {
+                appendLine("Screen: ${screenText.take(600)}")
+            }
+            if (conversationHistory.isNotEmpty()) {
+                conversationHistory.takeLast(2).forEach { (prevUser, prevAssistant) ->
+                    appendLine("User: ${prevUser.take(200)}")
+                    if (prevAssistant.isNotBlank()) {
+                        appendLine("Kairo: ${prevAssistant.take(240)}")
+                    }
+                }
+            }
+            appendLine("""To run a device action, emit ONLY: <tool_call>{"tool":"NAME","args":{...}}</tool_call>""")
+            appendLine("Tools:")
+            appendLine(selectCompactToolsForMessage(userMessage, rootPowerMode))
+            val explicitToolMatch = Regex("""(?:^|\s)[/@]([a-z_]{3,})\b""").find(userMessage.trim())
+            if (explicitToolMatch != null) {
+                appendLine("Use tool `${explicitToolMatch.groupValues[1]}` via <tool_call>...")
+            }
+            append("User: ")
+            append(userMessage)
+            return@buildString
+        }
+
         appendLine("You are Kairo (pronounced /kaj/roo/), a helpful on-device Android AI agent powered by Gemma 4.")
         val langLabel = when (preferredLanguage.lowercase()) {
             "nl" -> "Dutch (Nederlands)"
             "de" -> "German (Deutsch)"
             "ru" -> "Russian (Русский)"
             "zh" -> "Chinese (中文)"
+            "ko" -> "Korean (한국어)"
             else -> "English"
         }
         appendLine("User's preferred language: $langLabel. Reply in $langLabel unless the user explicitly writes in another language.")
@@ -207,6 +258,93 @@ class AndroidAgentTools(
         appendLine()
         append("User: ")
         append(userMessage)
+    }
+
+    private fun selectCompactToolsForMessage(userMessage: String, rootPowerMode: Boolean): String {
+        val lower = userMessage.lowercase()
+        val selected = linkedSetOf<String>()
+        fun addIf(match: Boolean, vararg specs: String) {
+            if (match) selected.addAll(specs)
+        }
+        addIf(
+            lower.contains("alarm") || lower.contains("timer") || lower.contains("time") || lower.contains("clock") ||
+                lower.contains("알람") || lower.contains("타이머") || lower.contains("시간") || lower.contains("몇 시"),
+            """- get_current_time: {}""",
+            """- set_alarm: {"hour":0-23,"minute":0-59,"label":"opt"}""",
+            """- set_timer: {"seconds":int,"label":"opt"}"""
+        )
+        addIf(
+            lower.contains("weather") || lower.contains("날씨") || lower.contains("location") || lower.contains("위치"),
+            """- get_weather: {"location":"city or current"}""",
+            """- get_current_location: {}"""
+        )
+        addIf(
+            lower.contains("call") || lower.contains("text") || lower.contains("sms") || lower.contains("whatsapp") ||
+                lower.contains("email") || lower.contains("전화") || lower.contains("문자") || lower.contains("메시지") || lower.contains("이메일"),
+            """- find_contact: {"name":"str"}""",
+            """- call_person: {"target":"name/phone"}""",
+            """- text_person: {"target":"name/phone","message":"str"}""",
+            """- send_email: {"to":"str","subject":"str","body":"str"}"""
+        )
+        addIf(
+            lower.contains("open") || lower.contains("app") || lower.contains("youtube") || lower.contains("spotify") ||
+                lower.contains("map") || lower.contains("search") || lower.contains("url") ||
+                lower.contains("열어") || lower.contains("실행") || lower.contains("검색") || lower.contains("유튜브") || lower.contains("지도"),
+            """- open_app: {"app_name":"str"}""",
+            """- web_search: {"query":"str"}""",
+            """- search_youtube: {"query":"str"}""",
+            """- open_maps_search: {"query":"str"}"""
+        )
+        addIf(
+            lower.contains("flashlight") || lower.contains("volume") || lower.contains("brightness") || lower.contains("battery") ||
+                lower.contains("setting") || lower.contains("wifi") || lower.contains("bluetooth") || lower.contains("storage") ||
+                lower.contains("손전등") || lower.contains("볼륨") || lower.contains("소리") || lower.contains("밝기") ||
+                lower.contains("배터리") || lower.contains("설정") || lower.contains("저장"),
+            """- toggle_flashlight: {"enabled":true|false}""",
+            """- set_volume: {"stream":"media|ring|alarm","percent":0-100}""",
+            """- set_brightness: {"percent":0-100}""",
+            """- get_device_status: {}""",
+            """- open_settings: {"setting":"wifi|bluetooth|display|sound|battery|general"}"""
+        )
+        addIf(
+            lower.contains("remember") || lower.contains("memory") || lower.contains("forgot") || lower.contains("clipboard") ||
+                lower.contains("note") || lower.contains("calendar") || lower.contains("기억") || lower.contains("메모") ||
+                lower.contains("클립보드") || lower.contains("일정") || lower.contains("캘린더"),
+            """- read_memories: {}""",
+            """- save_memory: {"fact":"str"}""",
+            """- search_ephemeral_memory: {"query":"str"}""",
+            """- create_note: {"title":"str","content":"str"}""",
+            """- create_calendar_event: {"title":"str","description":"opt"}"""
+        )
+        addIf(
+            lower.contains("calc") || lower.contains("python") || lower.contains("convert") || lower.contains("계산") || lower.contains("변환"),
+            """- calculate_or_convert: {"expression":"str"}""",
+            """- run_python_script: {"script":"python"}"""
+        )
+        addIf(
+            lower.contains("notification") || lower.contains("health") || lower.contains("photo") || lower.contains("image") ||
+                lower.contains("알림") || lower.contains("건강") || lower.contains("사진"),
+            """- get_notifications: {}""",
+            """- get_health_summary: {}""",
+            """- find_local_image: {"query":"str"}"""
+        )
+        if (rootPowerMode) {
+            selected.add("""- run_shell_command: {"command":"str"}""")
+        }
+        if (selected.isEmpty()) {
+            selected.addAll(
+                listOf(
+                    """- get_current_time: {}""",
+                    """- get_device_status: {}""",
+                    """- get_weather: {"location":"current"}""",
+                    """- open_app: {"app_name":"str"}""",
+                    """- web_search: {"query":"str"}""",
+                    """- set_alarm: {"hour":0-23,"minute":0-59}""",
+                    """- set_timer: {"seconds":int}"""
+                )
+            )
+        }
+        return selected.joinToString("\n")
     }
 
     fun buildFollowUpPrompt(
