@@ -33,7 +33,7 @@ class LiteRtLmModelUtilsTest {
         assertNull(LiteRtLmModelUtils.resolveVisionAccelerator(false, LocalAccelerator.GPU))
         assertNull(LiteRtLmModelUtils.resolveVisionAccelerator(false, LocalAccelerator.CPU))
         assertEquals(
-            LocalAccelerator.NPU,
+            LocalAccelerator.CPU,
             LiteRtLmModelUtils.resolveVisionAccelerator(true, LocalAccelerator.NPU)
         )
         assertEquals(

@@ -69,7 +69,9 @@ object LiteRtLmModelUtils {
         preferredAccelerator: LocalAccelerator
     ): LocalAccelerator? {
         if (!modelSupportsVision) return null
-        return preferredAccelerator
+        // Vision encoder runs on CPU next to an NPU decoder: one fewer set of NPU sessions to open
+        // (and possibly fail/close), which is what wedges the Samsung NPU driver.
+        return if (preferredAccelerator == LocalAccelerator.NPU) LocalAccelerator.CPU else preferredAccelerator
     }
 
     fun sanitizeStreamChunk(accumulated: String, includeThinking: Boolean): String {
@@ -95,6 +97,9 @@ object LiteRtLmModelUtils {
  * AssistantOverlayActivity share one NPU ENN session without exceeding Exynos SysMMU DVA limits.
  */
 class LiteRtLmLocalEngine(private val appContext: Context) {
+    /** Failed NPU engines are intentionally never closed (see ensureEngineLoaded). */
+    private val leakedNpuEngines = mutableListOf<Engine?>()
+
 
     private data class LoadedEngineKey(
         val modelPath: String,
@@ -390,12 +395,9 @@ class LiteRtLmLocalEngine(private val appContext: Context) {
         // Primary attempt with requested accelerator (e.g. Exynos 2400 NPU for both decoder + vision)
         val attempts = buildList {
             add(requestedAccelerator to visionAccel)
-            // If vision NPU init fails on an uncompiled vision encoder, retry decoder on NPU + vision on CPU
-            if (requestedAccelerator == LocalAccelerator.NPU && info.supportsVision) {
-                add(LocalAccelerator.NPU to LocalAccelerator.CPU)
-            }
-            // Final safe fallback to 6-thread CPU if NPU dispatch is unavailable on a non-Exynos device
-            if (requestedAccelerator != LocalAccelerator.CPU) {
+            // CPU fallback only for GPU. After an NPU failure we must NOT keep opening/closing models:
+            // the Samsung NPU driver deadlocks the whole NPU (enn_aidl-service) when sessions are closed early.
+            if (requestedAccelerator == LocalAccelerator.GPU) {
                 add(LocalAccelerator.CPU to if (info.supportsVision) LocalAccelerator.CPU else null)
             }
         }
@@ -430,13 +432,15 @@ class LiteRtLmLocalEngine(private val appContext: Context) {
                 return@withLock loaded
             } catch (t: Throwable) {
                 Log.w(TAG, "LiteRT-LM init failed for main=$mainAccel vision=$visAccel: ${t.message}", t)
+                lastError = t
                 if (mainAccel == LocalAccelerator.NPU || visAccel == LocalAccelerator.NPU) {
-                    // Samsung NPU driver (npu-session.c) can deadlock if a session is closed while its
-                    // async IMB allocation is still running. Give it time to finish before closing.
-                    kotlinx.coroutines.delay(3_000)
+                    // Samsung NPU driver (npu-session.c: imb_alloc_lock vs global_lock) deadlocks if NPU
+                    // sessions are closed while async IMB allocation runs. Leak the failed engine instead
+                    // of closing it, and stop here so the error is shown instead of retrying.
+                    leakedNpuEngines.add(candidate)
+                    break
                 }
                 runCatching { candidate?.close() }
-                lastError = t
             }
         }
 
