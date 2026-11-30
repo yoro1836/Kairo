@@ -608,6 +608,15 @@ class LiteRtLmLocalEngine(private val appContext: Context) {
                     maxNumImages = if (visAccel != null) 1 else null,
                     cacheDir = cacheDir
                 )
+                // A/B switch for the Samsung dispatch model-load path: if the marker file
+                // /sdcard/Download/kairo_npu_memload exists, open ENN models from memory (old Box path)
+                // instead of by file descriptor. Read by the dispatch at model-open time.
+                val memLoad = File("/sdcard/Download/kairo_npu_memload").exists()
+                runCatching {
+                    if (memLoad) android.system.Os.setenv("LITERT_SAMSUNG_FORCE_MEMORY_LOAD", "1", true)
+                    else android.system.Os.unsetenv("LITERT_SAMSUNG_FORCE_MEMORY_LOAD")
+                }
+                Log.i(TAG, "Samsung dispatch model load: ${if (memLoad) "memory" else "fd"}")
                 candidate = Engine(cfg)
                 val t0 = android.os.SystemClock.elapsedRealtime()
                 candidate.initialize()
