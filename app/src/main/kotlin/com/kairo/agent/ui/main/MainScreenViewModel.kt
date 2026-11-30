@@ -640,7 +640,8 @@ class MainScreenViewModel(
                     localLiteRtModels = localModels
                 )
             }
-            if (_state.value.settings.backendMode != EngineBackendMode.LITERT_LM && aiCoreStatus == ModelAvailability.AVAILABLE) {
+            val autoPrefersLocal = _state.value.settings.backendMode == EngineBackendMode.AUTO && localReady
+            if (_state.value.settings.backendMode != EngineBackendMode.LITERT_LM && !autoPrefersLocal && aiCoreStatus == ModelAvailability.AVAILABLE) {
                 engine.warmupModel(profile)
             }
             runCompatibilityChecks()

@@ -417,7 +417,9 @@ class LiteRtLmLocalEngine(private val appContext: Context) {
                     cacheDir = cacheDir
                 )
                 candidate = Engine(cfg)
+                val t0 = android.os.SystemClock.elapsedRealtime()
                 candidate.initialize()
+                Log.i(TAG, "LiteRT-LM ready: main=$mainAccel vision=$visAccel in ${android.os.SystemClock.elapsedRealtime() - t0} ms")
                 val loaded = ActiveEngineState(
                     key = key,
                     engine = candidate,
@@ -428,6 +430,11 @@ class LiteRtLmLocalEngine(private val appContext: Context) {
                 return@withLock loaded
             } catch (t: Throwable) {
                 Log.w(TAG, "LiteRT-LM init failed for main=$mainAccel vision=$visAccel: ${t.message}", t)
+                if (mainAccel == LocalAccelerator.NPU || visAccel == LocalAccelerator.NPU) {
+                    // Samsung NPU driver (npu-session.c) can deadlock if a session is closed while its
+                    // async IMB allocation is still running. Give it time to finish before closing.
+                    kotlinx.coroutines.delay(3_000)
+                }
                 runCatching { candidate?.close() }
                 lastError = t
             }

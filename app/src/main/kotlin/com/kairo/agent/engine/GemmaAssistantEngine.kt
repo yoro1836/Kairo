@@ -226,7 +226,14 @@ class GemmaAssistantEngine(context: Context? = null) {
         thinkHarder: Boolean = false,
         settings: AgentSettings = AgentSettings()
     ): Flow<String> {
-        if (settings.backendMode == EngineBackendMode.LITERT_LM) {
+        // A selected local .litertlm model always wins over AICore in AUTO mode (Exynos NPU first).
+        val preferLocalModel = settings.backendMode == EngineBackendMode.AUTO &&
+            settings.liteRtModelPath.isNotBlank() && java.io.File(settings.liteRtModelPath).isFile
+        android.util.Log.i(
+            "KairoEngine",
+            "streamResponse: mode=${settings.backendMode} model='${settings.liteRtModelPath}' accel=${settings.liteRtAccelerator} preferLocal=$preferLocalModel"
+        )
+        if (settings.backendMode == EngineBackendMode.LITERT_LM || preferLocalModel) {
             val local = liteRtEngine ?: return flow {
                 throw IllegalStateException("LiteRT-LM NPU engine is unavailable (missing Android Context).")
             }
