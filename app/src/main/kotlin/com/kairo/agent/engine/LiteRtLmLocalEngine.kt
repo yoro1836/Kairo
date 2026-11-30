@@ -69,9 +69,7 @@ object LiteRtLmModelUtils {
         preferredAccelerator: LocalAccelerator
     ): LocalAccelerator? {
         if (!modelSupportsVision) return null
-        // Vision encoder runs on CPU next to an NPU decoder: one fewer set of NPU sessions to open
-        // (and possibly fail/close), which is what wedges the Samsung NPU driver.
-        return if (preferredAccelerator == LocalAccelerator.NPU) LocalAccelerator.CPU else preferredAccelerator
+        return preferredAccelerator
     }
 
     fun sanitizeStreamChunk(accumulated: String, includeThinking: Boolean): String {
