@@ -89,10 +89,10 @@ class AndroidAgentTools(
 ) {
 
     /**
-     * Builds a static, KV-cache-friendly system instruction for local LiteRT-LM models
-     * that loads ALL available Android tools at once (no situational keyword gating)
-     * while staying compact enough (~410 tokens) to fit comfortably in 2048-token context
-     * alongside Vision images and multi-turn history.
+     * Builds a compact (~75 token), KV-cache-friendly system instruction for local LiteRT-LM models.
+     * Instead of preloading all 46 Android tools (~410 tokens) on every conversation start,
+     * the model receives only the `search_tools` discovery instruction and looks up
+     * matching tools on demand when the user asks for phone info or an Android action.
      */
     fun buildLocalSystemInstruction(
         persona: AgentPersona = AgentPersona.DEFAULT,
@@ -100,57 +100,16 @@ class AndroidAgentTools(
         preferredLanguage: String = "en",
         incognito: Boolean = false
     ): String = buildString {
-        appendLine("You are Kairo, a friendly, polite, and helpful on-device Android AI assistant.")
-        val langLabel = when (preferredLanguage.lowercase()) {
-            "nl" -> "Dutch"
-            "de" -> "German"
-            "ru" -> "Russian"
-            "zh" -> "Chinese"
-            "ko" -> "Korean"
-            else -> "English"
-        }
-        appendLine("Reply naturally and warmly in the user's language (default: $langLabel).")
+        appendLine("You are Kairo, a friendly, polite on-device Android AI assistant. Reply naturally in the user's language.")
         if (persona != AgentPersona.DEFAULT) {
             appendLine("Persona: ${persona.instruction}")
         }
-        if (!incognito) {
-            val memoryBlock = memoryStore.formatForPrompt()
-            if (memoryBlock.isNotEmpty()) {
-                append(memoryBlock)
-            }
-            appendLine("Only emit <memory>fact</memory> when the user explicitly shares personal facts about themselves.")
-        } else {
+        if (incognito) {
             appendLine("Incognito mode: do not use or save personal memory.")
         }
-        appendLine("""To check phone info/status or perform any Android action, emit ONLY: <tool_call>{"tool":"NAME","args":{...}}</tool_call>""")
-        appendLine("Never refuse or claim you cannot access phone info or actions when a tool below matches; call the tool directly.")
-        append("Tools: ")
-        append(
-            "get_device_status(), get_storage_and_memory(), get_current_time(), get_current_location(), " +
-                "get_weather(location), get_health_summary(), get_notifications(), " +
-                "read_memories(), save_memory(fact), forget_memory(query), search_ephemeral_memory(query), " +
-                "find_contact(name), call_person(target), text_person(target,message), send_whatsapp(target,message), " +
-                "send_email(to,subject,body), send_image_to_person(caption?), find_installed_apps(query), " +
-                "open_app(app_name), open_split_screen(app_name,second_app_name?), " +
-                "open_settings(setting:wifi|bluetooth|display|sound|battery|location|health|notifications|general), " +
-                "open_camera(), open_clock(), open_url(url), open_spotify(query?), open_maps_search(query), " +
-                "navigate_to(destination), search_play_store(query), search_youtube(query), web_search(query), " +
-                "play_media(query), media_control(action:play_pause|next|previous|stop), " +
-                "set_alarm(hour,minute,label?), set_timer(seconds,label?), toggle_flashlight(enabled), " +
-                "set_volume(stream:media|ring|alarm,percent), set_brightness(percent), set_ringer_mode(mode:normal|vibrate|silent), " +
-                "create_calendar_event(title,description?), create_note(title,content), copy_to_clipboard(text), share_text(text), " +
-                "find_local_image(query), calculate_or_convert(expression), run_python_script(script), translate_text(text,target_lang)"
-        )
-        val mcpServers = McpClientManager.parseServerUrls(
-            com.kairo.agent.data.AgentSettingsStore(context).load().mcpServerUrls
-        )
-        if (mcpServers.isNotEmpty()) {
-            append(", call_mcp_tool(server,tool,args) [servers: ${mcpServers.joinToString(", ")}]")
-        }
-        if (rootPowerMode) {
-            append(", run_shell_command(command)")
-        }
-        append(".")
+        appendLine("""To look up Android tools for phone info, storage, time, weather, alarms, settings, apps, contacts, or memory, emit ONLY:""")
+        appendLine("""<tool_call>{"tool":"search_tools","args":{"query":"keywords"}}</tool_call>""")
+        append("Never say you cannot access phone info or actions—call search_tools first.")
     }
 
     fun buildAgentPrompt(
@@ -482,6 +441,21 @@ class AndroidAgentTools(
         rootPowerMode: Boolean
     ): AgentActionResult {
         val result = when (tool) {
+            "search_tools", "find_tools", "list_tools" -> {
+                val query = args.optString("query")
+                    .ifBlank { args.optString("keywords") }
+                    .ifBlank { args.optString("keyword") }
+                val mcpServers = McpClientManager.parseServerUrls(
+                    com.kairo.agent.data.AgentSettingsStore(context).load().mcpServerUrls
+                )
+                val matches = LocalToolCatalog.search(
+                    query = query,
+                    rootPowerMode = rootPowerMode,
+                    mcpServers = mcpServers
+                )
+                val summaryLabel = if (query.isBlank()) "Searched available tools" else "Searched tools: $query"
+                AgentActionResult(executed = true, summary = summaryLabel, resultData = matches, success = true)
+            }
             "get_device_status" -> getDeviceStatus()
             "get_current_location" -> getCurrentLocation()
             "get_health_summary" -> getHealthSummary()

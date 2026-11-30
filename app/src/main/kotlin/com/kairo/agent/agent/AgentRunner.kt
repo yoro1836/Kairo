@@ -98,7 +98,9 @@ class AgentRunner(
                 }
                 append(userPrompt)
                 if (explicitToolMatch != null) {
-                    append("\n[Use tool `${explicitToolMatch.groupValues[1]}` via <tool_call>...]")
+                    val toolName = explicitToolMatch.groupValues[1]
+                    val spec = LocalToolCatalog.search(toolName, rootPowerMode = settings.rootPowerMode, maxResults = 2)
+                    append("\nMatching tool:\n$spec\nCall `$toolName` via <tool_call>{\"tool\":\"$toolName\",\"args\":{...}}</tool_call>.")
                 }
             }
         } else {
@@ -140,7 +142,7 @@ class AgentRunner(
             }
         }
 
-        val rawOutput = firstTurnRaw.toString()
+        var rawOutput = firstTurnRaw.toString()
         val autoSavedMemories = if (incognito) emptyList() else tools.extractAndSaveMemories(rawOutput)
 
         if (!tools.hasToolCall(rawOutput)) {
@@ -161,7 +163,62 @@ class AgentRunner(
             return@flow
         }
 
-        val detectedTool = tools.extractToolName(rawOutput) ?: "action"
+        // On-demand tool discovery: if the model called `search_tools`, return only matching
+        // tool schemas into the live KV-cached conversation and let it emit the concrete tool call.
+        var detectedTool = tools.extractToolName(rawOutput) ?: "action"
+        if (detectedTool in TOOL_DISCOVERY_NAMES) {
+            emit(AgentStreamEvent.RunningTool("search_tools"))
+            val discoveryResult = tools.executeFromModelOutput(
+                rawOutput = rawOutput,
+                attachedImage = image,
+                rootPowerMode = settings.rootPowerMode
+            )
+            discoveryResult.summary?.let {
+                emit(AgentStreamEvent.ToolCompleted(summary = it, success = discoveryResult.success))
+            }
+            val selectionPrompt = buildString {
+                appendLine("Matching Android tools:")
+                appendLine(discoveryResult.resultData.orEmpty())
+                append("""Call the best matching tool using ONLY <tool_call>{"tool":"NAME","args":{...}}</tool_call>, or reply directly to the user if no tool is needed.""")
+            }
+            val selectionRaw = StringBuilder()
+            var selectionFirstTokenMs = 0L
+            var selectionTokens = 0
+            engine.streamResponse(
+                userQuery = selectionPrompt,
+                thinkHarder = thinkHarder,
+                settings = settings,
+                systemInstruction = nativeSystemInstruction,
+                conversationKey = localConversationKey
+            ).collect { chunk ->
+                if (selectionFirstTokenMs == 0L) selectionFirstTokenMs = System.currentTimeMillis()
+                selectionTokens += if (isLocalLiteRt) {
+                    1
+                } else {
+                    chunk.split(Regex("\\s+")).count { it.isNotEmpty() }.coerceAtLeast(1)
+                }
+                selectionRaw.append(chunk)
+                val visible = tools.stripToolCallMarkup(selectionRaw.toString())
+                if (visible.isNotEmpty() && !tools.hasToolCall(selectionRaw.toString())) {
+                    emit(AgentStreamEvent.PartialText(visible, computeStats(startMs, selectionFirstTokenMs, selectionTokens, sampleProcessRam = false)))
+                }
+            }
+            rawOutput = selectionRaw.toString()
+            if (!tools.hasToolCall(rawOutput) || tools.extractToolName(rawOutput) in TOOL_DISCOVERY_NAMES) {
+                val clean = tools.stripToolCallMarkup(rawOutput)
+                    .ifBlank { "I looked up available tools, please try phrasing your request again." }
+                emit(
+                    AgentStreamEvent.Finished(
+                        finalText = clean,
+                        actionSummary = discoveryResult.summary,
+                        actionSuccess = true,
+                        stats = computeStats(startMs, selectionFirstTokenMs.takeIf { it > 0L } ?: firstTokenMs, selectionTokens.coerceAtLeast(chunkCount), sampleProcessRam = true)
+                    )
+                )
+                return@flow
+            }
+            detectedTool = tools.extractToolName(rawOutput) ?: "action"
+        }
         if (detectedTool in DANGEROUS_TOOLS && confirmDangerousTool != null) {
             val friendly = tools.formatFriendlyToolDescription(detectedTool, rawOutput)
             val allowed = confirmDangerousTool(detectedTool, friendly)
@@ -331,6 +388,7 @@ class AgentRunner(
     private enum class MicroAgentRoute { TOOL_ACTION, SUMMARIZE, MEMORY_QUERY, GENERAL }
 
     private companion object {
+        val TOOL_DISCOVERY_NAMES = setOf("search_tools", "find_tools", "list_tools")
         val DANGEROUS_TOOLS = setOf(
             "call_person", "dial_phone", "text_person", "send_sms",
             "send_whatsapp", "send_email", "run_shell_command",
