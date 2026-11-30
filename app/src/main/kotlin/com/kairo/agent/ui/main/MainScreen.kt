@@ -337,7 +337,7 @@ fun MainScreen(
         ActivityResultContracts.PickVisualMedia()
     ) { uri ->
         if (uri != null) {
-            attachedImage = ScreenContextHolder.decodeBitmapFromUri(context, uri, maxDimension = 512)
+            attachedImage = ScreenContextHolder.decodeBitmapFromUri(context, uri, maxDimension = 1280)
         }
     }
 

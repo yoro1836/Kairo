@@ -576,17 +576,17 @@ class LiteRtLmLocalEngine(private val appContext: Context) {
     }
 
     private fun encodeBitmapForVision(bitmap: Bitmap): ByteArray {
-        val maxEdge = 512
-        val scaled = if (bitmap.width > maxEdge || bitmap.height > maxEdge) {
-            val scale = maxEdge.toFloat() / maxOf(bitmap.width, bitmap.height).toFloat()
-            val w = (bitmap.width * scale).toInt().coerceAtLeast(1)
-            val h = (bitmap.height * scale).toInt().coerceAtLeast(1)
-            Bitmap.createScaledBitmap(bitmap, w, h, true)
+        // Resize directly to VisionEncoder's native 512x512 from the full decoded bitmap
+        // (avoids shrinking a tall screenshot's width below 512px then upscaling) and use
+        // lossless PNG so small Korean/English OCR strokes have zero JPEG artifacts.
+        val target = 512
+        val scaled = if (bitmap.width != target || bitmap.height != target) {
+            Bitmap.createScaledBitmap(bitmap, target, target, true)
         } else {
             bitmap
         }
         val baos = ByteArrayOutputStream()
-        scaled.compress(Bitmap.CompressFormat.JPEG, 90, baos)
+        scaled.compress(Bitmap.CompressFormat.PNG, 100, baos)
         if (scaled !== bitmap) scaled.recycle()
         return baos.toByteArray()
     }
