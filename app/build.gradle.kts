@@ -43,10 +43,26 @@ android {
     }
   }
 
+  signingConfigs {
+    // Fixed debug key (not secret) so CI builds keep the same signature and update in place.
+    create("npuDebug") {
+      storeFile = rootProject.file("signing/kairo-npu-debug.jks")
+      storePassword = "kairo-debug"
+      keyAlias = "kairo"
+      keyPassword = "kairo-debug"
+      enableV1Signing = true
+      enableV2Signing = true
+      enableV3Signing = true
+    }
+  }
+
   buildTypes {
+    debug {
+      signingConfig = signingConfigs.getByName("npuDebug")
+    }
     release {
       isMinifyEnabled = false
-      signingConfig = signingConfigs.getByName("debug")
+      signingConfig = signingConfigs.getByName("npuDebug")
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
     }
   }
