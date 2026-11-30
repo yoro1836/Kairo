@@ -88,6 +88,71 @@ class AndroidAgentTools(
     private val memoryStore: MemoryStore = MemoryStore(context)
 ) {
 
+    /**
+     * Builds a static, KV-cache-friendly system instruction for local LiteRT-LM models
+     * that loads ALL available Android tools at once (no situational keyword gating)
+     * while staying compact enough (~410 tokens) to fit comfortably in 2048-token context
+     * alongside Vision images and multi-turn history.
+     */
+    fun buildLocalSystemInstruction(
+        persona: AgentPersona = AgentPersona.DEFAULT,
+        rootPowerMode: Boolean = false,
+        preferredLanguage: String = "en",
+        incognito: Boolean = false
+    ): String = buildString {
+        appendLine("You are Kairo, a friendly, polite, and helpful on-device Android AI assistant.")
+        val langLabel = when (preferredLanguage.lowercase()) {
+            "nl" -> "Dutch"
+            "de" -> "German"
+            "ru" -> "Russian"
+            "zh" -> "Chinese"
+            "ko" -> "Korean"
+            else -> "English"
+        }
+        appendLine("Reply naturally and warmly in the user's language (default: $langLabel).")
+        if (persona != AgentPersona.DEFAULT) {
+            appendLine("Persona: ${persona.instruction}")
+        }
+        if (!incognito) {
+            val memoryBlock = memoryStore.formatForPrompt()
+            if (memoryBlock.isNotEmpty()) {
+                append(memoryBlock)
+            }
+            appendLine("Only emit <memory>fact</memory> when the user explicitly shares personal facts about themselves.")
+        } else {
+            appendLine("Incognito mode: do not use or save personal memory.")
+        }
+        appendLine("""To check phone info/status or perform any Android action, emit ONLY: <tool_call>{"tool":"NAME","args":{...}}</tool_call>""")
+        appendLine("Never refuse or claim you cannot access phone info or actions when a tool below matches; call the tool directly.")
+        append("Tools: ")
+        append(
+            "get_device_status(), get_storage_and_memory(), get_current_time(), get_current_location(), " +
+                "get_weather(location), get_health_summary(), get_notifications(), " +
+                "read_memories(), save_memory(fact), forget_memory(query), search_ephemeral_memory(query), " +
+                "find_contact(name), call_person(target), text_person(target,message), send_whatsapp(target,message), " +
+                "send_email(to,subject,body), send_image_to_person(caption?), find_installed_apps(query), " +
+                "open_app(app_name), open_split_screen(app_name,second_app_name?), " +
+                "open_settings(setting:wifi|bluetooth|display|sound|battery|location|health|notifications|general), " +
+                "open_camera(), open_clock(), open_url(url), open_spotify(query?), open_maps_search(query), " +
+                "navigate_to(destination), search_play_store(query), search_youtube(query), web_search(query), " +
+                "play_media(query), media_control(action:play_pause|next|previous|stop), " +
+                "set_alarm(hour,minute,label?), set_timer(seconds,label?), toggle_flashlight(enabled), " +
+                "set_volume(stream:media|ring|alarm,percent), set_brightness(percent), set_ringer_mode(mode:normal|vibrate|silent), " +
+                "create_calendar_event(title,description?), create_note(title,content), copy_to_clipboard(text), share_text(text), " +
+                "find_local_image(query), calculate_or_convert(expression), run_python_script(script), translate_text(text,target_lang)"
+        )
+        val mcpServers = McpClientManager.parseServerUrls(
+            com.kairo.agent.data.AgentSettingsStore(context).load().mcpServerUrls
+        )
+        if (mcpServers.isNotEmpty()) {
+            append(", call_mcp_tool(server,tool,args) [servers: ${mcpServers.joinToString(", ")}]")
+        }
+        if (rootPowerMode) {
+            append(", run_shell_command(command)")
+        }
+        append(".")
+    }
+
     fun buildAgentPrompt(
         userMessage: String,
         screenText: String? = null,
@@ -95,58 +160,8 @@ class AndroidAgentTools(
         persona: AgentPersona = AgentPersona.DEFAULT,
         rootPowerMode: Boolean = false,
         preferredLanguage: String = "en",
-        incognito: Boolean = false,
-        compactForLocalNpu: Boolean = false,
-        includeTools: Boolean = true
+        incognito: Boolean = false
     ): String = buildString {
-        if (compactForLocalNpu && !includeTools) {
-            appendLine("You are Kairo, a helpful on-device AI assistant. Reply clearly and concisely in the user's language.")
-            if (persona != AgentPersona.DEFAULT) {
-                appendLine("Style: ${persona.instruction}")
-            }
-            if (!screenText.isNullOrBlank()) {
-                appendLine("Screen text:")
-                appendLine(screenText.take(800))
-            }
-            if (conversationHistory.isNotEmpty()) {
-                conversationHistory.takeLast(3).forEach { (prevUser, prevAssistant) ->
-                    appendLine("User: ${prevUser.take(240)}")
-                    if (prevAssistant.isNotBlank()) {
-                        appendLine("Assistant: ${prevAssistant.take(300)}")
-                    }
-                }
-            }
-            append("User: ")
-            append(userMessage)
-            return@buildString
-        }
-
-        if (compactForLocalNpu && includeTools) {
-            appendLine("You are Kairo, an on-device Android AI agent. Reply in the user's language.")
-            appendLine("Context: ${currentTimeString()}, ${batteryContextString()}.")
-            if (!screenText.isNullOrBlank()) {
-                appendLine("Screen: ${screenText.take(600)}")
-            }
-            if (conversationHistory.isNotEmpty()) {
-                conversationHistory.takeLast(2).forEach { (prevUser, prevAssistant) ->
-                    appendLine("User: ${prevUser.take(200)}")
-                    if (prevAssistant.isNotBlank()) {
-                        appendLine("Kairo: ${prevAssistant.take(240)}")
-                    }
-                }
-            }
-            appendLine("""To run a device action, emit ONLY: <tool_call>{"tool":"NAME","args":{...}}</tool_call>""")
-            appendLine("Tools:")
-            appendLine(selectCompactToolsForMessage(userMessage, rootPowerMode))
-            val explicitToolMatch = Regex("""(?:^|\s)[/@]([a-z_]{3,})\b""").find(userMessage.trim())
-            if (explicitToolMatch != null) {
-                appendLine("Use tool `${explicitToolMatch.groupValues[1]}` via <tool_call>...")
-            }
-            append("User: ")
-            append(userMessage)
-            return@buildString
-        }
-
         appendLine("You are Kairo (pronounced /kaj/roo/), a helpful on-device Android AI agent powered by Gemma 4.")
         val langLabel = when (preferredLanguage.lowercase()) {
             "nl" -> "Dutch (Nederlands)"
@@ -260,93 +275,6 @@ class AndroidAgentTools(
         append(userMessage)
     }
 
-    private fun selectCompactToolsForMessage(userMessage: String, rootPowerMode: Boolean): String {
-        val lower = userMessage.lowercase()
-        val selected = linkedSetOf<String>()
-        fun addIf(match: Boolean, vararg specs: String) {
-            if (match) selected.addAll(specs)
-        }
-        addIf(
-            lower.contains("alarm") || lower.contains("timer") || lower.contains("time") || lower.contains("clock") ||
-                lower.contains("알람") || lower.contains("타이머") || lower.contains("시간") || lower.contains("몇 시"),
-            """- get_current_time: {}""",
-            """- set_alarm: {"hour":0-23,"minute":0-59,"label":"opt"}""",
-            """- set_timer: {"seconds":int,"label":"opt"}"""
-        )
-        addIf(
-            lower.contains("weather") || lower.contains("날씨") || lower.contains("location") || lower.contains("위치"),
-            """- get_weather: {"location":"city or current"}""",
-            """- get_current_location: {}"""
-        )
-        addIf(
-            lower.contains("call") || lower.contains("text") || lower.contains("sms") || lower.contains("whatsapp") ||
-                lower.contains("email") || lower.contains("전화") || lower.contains("문자") || lower.contains("메시지") || lower.contains("이메일"),
-            """- find_contact: {"name":"str"}""",
-            """- call_person: {"target":"name/phone"}""",
-            """- text_person: {"target":"name/phone","message":"str"}""",
-            """- send_email: {"to":"str","subject":"str","body":"str"}"""
-        )
-        addIf(
-            lower.contains("open") || lower.contains("app") || lower.contains("youtube") || lower.contains("spotify") ||
-                lower.contains("map") || lower.contains("search") || lower.contains("url") ||
-                lower.contains("열어") || lower.contains("실행") || lower.contains("검색") || lower.contains("유튜브") || lower.contains("지도"),
-            """- open_app: {"app_name":"str"}""",
-            """- web_search: {"query":"str"}""",
-            """- search_youtube: {"query":"str"}""",
-            """- open_maps_search: {"query":"str"}"""
-        )
-        addIf(
-            lower.contains("flashlight") || lower.contains("volume") || lower.contains("brightness") || lower.contains("battery") ||
-                lower.contains("setting") || lower.contains("wifi") || lower.contains("bluetooth") || lower.contains("storage") ||
-                lower.contains("손전등") || lower.contains("볼륨") || lower.contains("소리") || lower.contains("밝기") ||
-                lower.contains("배터리") || lower.contains("설정") || lower.contains("저장"),
-            """- toggle_flashlight: {"enabled":true|false}""",
-            """- set_volume: {"stream":"media|ring|alarm","percent":0-100}""",
-            """- set_brightness: {"percent":0-100}""",
-            """- get_device_status: {}""",
-            """- open_settings: {"setting":"wifi|bluetooth|display|sound|battery|general"}"""
-        )
-        addIf(
-            lower.contains("remember") || lower.contains("memory") || lower.contains("forgot") || lower.contains("clipboard") ||
-                lower.contains("note") || lower.contains("calendar") || lower.contains("기억") || lower.contains("메모") ||
-                lower.contains("클립보드") || lower.contains("일정") || lower.contains("캘린더"),
-            """- read_memories: {}""",
-            """- save_memory: {"fact":"str"}""",
-            """- search_ephemeral_memory: {"query":"str"}""",
-            """- create_note: {"title":"str","content":"str"}""",
-            """- create_calendar_event: {"title":"str","description":"opt"}"""
-        )
-        addIf(
-            lower.contains("calc") || lower.contains("python") || lower.contains("convert") || lower.contains("계산") || lower.contains("변환"),
-            """- calculate_or_convert: {"expression":"str"}""",
-            """- run_python_script: {"script":"python"}"""
-        )
-        addIf(
-            lower.contains("notification") || lower.contains("health") || lower.contains("photo") || lower.contains("image") ||
-                lower.contains("알림") || lower.contains("건강") || lower.contains("사진"),
-            """- get_notifications: {}""",
-            """- get_health_summary: {}""",
-            """- find_local_image: {"query":"str"}"""
-        )
-        if (rootPowerMode) {
-            selected.add("""- run_shell_command: {"command":"str"}""")
-        }
-        if (selected.isEmpty()) {
-            selected.addAll(
-                listOf(
-                    """- get_current_time: {}""",
-                    """- get_device_status: {}""",
-                    """- get_weather: {"location":"current"}""",
-                    """- open_app: {"app_name":"str"}""",
-                    """- web_search: {"query":"str"}""",
-                    """- set_alarm: {"hour":0-23,"minute":0-59}""",
-                    """- set_timer: {"seconds":int}"""
-                )
-            )
-        }
-        return selected.joinToString("\n")
-    }
-
     fun buildFollowUpPrompt(
         userMessage: String,
         toolName: String,
@@ -363,11 +291,15 @@ class AndroidAgentTools(
     }
 
     fun hasToolCall(rawText: String): Boolean =
-        TOOL_CALL_REGEX.containsMatchIn(rawText) || GEMMA_CALL_REGEX.containsMatchIn(rawText)
+        TOOL_CALL_REGEX.containsMatchIn(rawText) ||
+            LFM_XML_CALL_REGEX.containsMatchIn(rawText) ||
+            GEMMA_CALL_REGEX.containsMatchIn(rawText)
 
     fun formatFriendlyToolDescription(toolName: String, rawOutput: String): String {
         val args = TOOL_CALL_REGEX.find(rawOutput)?.let { match ->
             runCatching { JSONObject(match.groupValues[1]).optJSONObject("args") }.getOrNull()
+        } ?: LFM_XML_CALL_REGEX.find(rawOutput)?.let { match ->
+            parseLfmXmlParams(match.groupValues[2])
         }
         return when (toolName) {
             "call_person", "dial_phone" -> {
@@ -409,6 +341,9 @@ class AndroidAgentTools(
         TOOL_CALL_REGEX.find(rawText)?.let { match ->
             return runCatching { JSONObject(match.groupValues[1]).optString("tool").takeIf { it.isNotBlank() } }.getOrNull()
         }
+        LFM_XML_CALL_REGEX.find(rawText)?.let { match ->
+            return match.groupValues[1].trim().takeIf { it.isNotBlank() }
+        }
         GEMMA_CALL_REGEX.find(rawText)?.let { match ->
             return match.groupValues[1].trim().takeIf { it.isNotBlank() }
         }
@@ -435,6 +370,7 @@ class AndroidAgentTools(
     fun stripToolCallMarkup(rawText: String): String {
         var cleaned = rawText
             .replace(TOOL_CALL_REGEX, "")
+            .replace(LFM_XML_CALL_REGEX, "")
             .replace(GEMMA_CALL_REGEX, "")
             .replace(MEMORY_TAG_REGEX, "")
             .replace(CTRL_TAG_REGEX, "")
@@ -469,6 +405,18 @@ class AndroidAgentTools(
             }
         }
 
+        LFM_XML_CALL_REGEX.find(rawOutput)?.let { match ->
+            val tool = match.groupValues[1].trim()
+            val body = match.groupValues[2]
+            return runCatching {
+                val args = parseLfmXmlParams(body)
+                dispatchTool(tool, args, attachedImage, rootPowerMode)
+            }.getOrElse { error ->
+                val msg = error.localizedMessage ?: "Invalid tool call"
+                return AgentActionResult(executed = true, summary = "Action failed: $msg", resultData = msg, success = false)
+            }
+        }
+
         GEMMA_CALL_REGEX.find(rawOutput)?.let { match ->
             val tool = match.groupValues[1].trim()
             val rawArgs = match.groupValues[2].trim()
@@ -482,6 +430,21 @@ class AndroidAgentTools(
         }
 
         return AgentActionResult(executed = false)
+    }
+
+    private fun parseLfmXmlParams(body: String): JSONObject {
+        val obj = JSONObject()
+        LFM_XML_PARAM_REGEX.findAll(body).forEach { m ->
+            val k = m.groupValues[1].trim()
+            val v = m.groupValues[2].trim()
+            when {
+                v.equals("true", ignoreCase = true) -> obj.put(k, true)
+                v.equals("false", ignoreCase = true) -> obj.put(k, false)
+                v.toIntOrNull() != null -> obj.put(k, v.toInt())
+                else -> obj.put(k, v)
+            }
+        }
+        return obj
     }
 
     private fun parseFlexibleArgs(rawArgs: String): JSONObject {
@@ -1551,6 +1514,8 @@ class AndroidAgentTools(
 
     private companion object {
         val TOOL_CALL_REGEX = Regex("""<tool_call>\s*(\{.*?\})\s*</tool_call>""", RegexOption.DOT_MATCHES_ALL)
+        val LFM_XML_CALL_REGEX = Regex("""<tool_call>\s*<function=([a-zA-Z0-9_]+)>(.*?)</function>\s*</tool_call>""", RegexOption.DOT_MATCHES_ALL)
+        val LFM_XML_PARAM_REGEX = Regex("""<parameter=([a-zA-Z0-9_]+)>(.*?)</parameter>""", RegexOption.DOT_MATCHES_ALL)
         val GEMMA_CALL_REGEX = Regex("""(?:<ctrl\d+>)?\s*call:([a-zA-Z0-9_]+)(\{.*?\})\s*(?:<ctrl\d+>)?""", RegexOption.DOT_MATCHES_ALL)
         val MEMORY_TAG_REGEX = Regex("""<memory>(.*?)</memory>""", RegexOption.DOT_MATCHES_ALL)
         val CTRL_TAG_REGEX = Regex("""<ctrl\d+>""")

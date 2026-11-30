@@ -77,29 +77,29 @@ class AgentRunner(
 
         val isLocalLiteRt = settings.backendMode == com.kairo.agent.data.EngineBackendMode.LITERT_LM ||
             (settings.backendMode == com.kairo.agent.data.EngineBackendMode.AUTO && settings.liteRtModelPath.isNotBlank())
-        val explicitTool = Regex("""(?:^|\s)[/@]([a-z_]{3,})\b""").containsMatchIn(userPrompt.trim())
-        // When an image is attached (unless explicit /tool), always keep vision chat direct without tool-call wrapper
-        val includeTools = !isLocalLiteRt ||
-            explicitTool ||
-            (image == null && (route == MicroAgentRoute.TOOL_ACTION || route == MicroAgentRoute.MEMORY_QUERY))
+        val explicitToolMatch = Regex("""(?:^|\s)[/@]([a-z_]{3,})\b""").find(userPrompt.trim())
 
-        val useNativeLocalChat = isLocalLiteRt && !includeTools
-        val nativeSystemInstruction = if (useNativeLocalChat) {
-            buildString {
-                append("You are Kairo, a concise AI assistant.")
-                if (persona != AgentPersona.DEFAULT) {
-                    append(" ")
-                    append(persona.instruction)
-                }
-            }
+        val nativeSystemInstruction = if (isLocalLiteRt) {
+            tools.buildLocalSystemInstruction(
+                persona = persona,
+                rootPowerMode = settings.rootPowerMode,
+                preferredLanguage = settings.preferredLanguage,
+                incognito = incognito
+            )
         } else {
             ""
         }
-        val initialPrompt = if (useNativeLocalChat) {
-            if (!screenText.isNullOrBlank()) {
-                "Screen text:\n${screenText.take(600)}\n\n$userPrompt"
-            } else {
-                userPrompt
+        val initialPrompt = if (isLocalLiteRt) {
+            buildString {
+                if (!screenText.isNullOrBlank()) {
+                    appendLine("Screen text:")
+                    appendLine(screenText.take(600))
+                    appendLine()
+                }
+                append(userPrompt)
+                if (explicitToolMatch != null) {
+                    append("\n[Use tool `${explicitToolMatch.groupValues[1]}` via <tool_call>...]")
+                }
             }
         } else {
             tools.buildAgentPrompt(
@@ -109,13 +109,11 @@ class AgentRunner(
                 persona = persona,
                 rootPowerMode = settings.rootPowerMode,
                 preferredLanguage = settings.preferredLanguage,
-                incognito = incognito,
-                compactForLocalNpu = isLocalLiteRt,
-                includeTools = includeTools
+                incognito = incognito
             )
         }
-        val localConversationKey = if (useNativeLocalChat) {
-            "chat_${persona.name}_${incognito}"
+        val localConversationKey = if (isLocalLiteRt) {
+            "agent_${persona.name}_${incognito}_${settings.rootPowerMode}_${settings.preferredLanguage}"
         } else {
             null
         }
@@ -173,7 +171,7 @@ class AgentRunner(
                         finalText = "Cancelled `$detectedTool` before execution.",
                         actionSummary = "Cancelled: $detectedTool",
                         actionSuccess = false,
-                        stats = computeStats(startMs, firstTokenMs, chunkCount)
+                        stats = computeStats(startMs, firstTokenMs, chunkCount, sampleProcessRam = true)
                     )
                 )
                 return@flow
@@ -189,18 +187,24 @@ class AgentRunner(
 
         // Self-healing retry loop: if a tool call fails, feed the error back once so Kairo can course-correct
         if (!actionResult.success) {
-            val retryPrompt = tools.buildFollowUpPrompt(
-                userMessage = "$userPrompt\n[System: Previous tool `${actionResult.toolName ?: detectedTool}` failed with: ${actionResult.summary ?: actionResult.resultData}. Course-correct with another tool call if possible, or explain clearly.]",
-                toolName = actionResult.toolName ?: detectedTool,
-                toolResult = actionResult.resultData ?: actionResult.summary.orEmpty(),
-                success = false,
-                persona = persona
-            )
+            val retryPrompt = if (isLocalLiteRt) {
+                "Tool `${actionResult.toolName ?: detectedTool}` failed: ${actionResult.summary ?: actionResult.resultData}. Try another matching tool call if possible, or explain politely."
+            } else {
+                tools.buildFollowUpPrompt(
+                    userMessage = "$userPrompt\n[System: Previous tool `${actionResult.toolName ?: detectedTool}` failed with: ${actionResult.summary ?: actionResult.resultData}. Course-correct with another tool call if possible, or explain clearly.]",
+                    toolName = actionResult.toolName ?: detectedTool,
+                    toolResult = actionResult.resultData ?: actionResult.summary.orEmpty(),
+                    success = false,
+                    persona = persona
+                )
+            }
             val retryRaw = StringBuilder()
             engine.streamResponse(
                 userQuery = retryPrompt,
                 thinkHarder = thinkHarder,
-                settings = settings
+                settings = settings,
+                systemInstruction = nativeSystemInstruction,
+                conversationKey = localConversationKey
             ).collect { chunk -> retryRaw.append(chunk) }
             val retryStr = retryRaw.toString()
             if (tools.hasToolCall(retryStr)) {
@@ -220,26 +224,41 @@ class AgentRunner(
             emit(AgentStreamEvent.ToolCompleted(summary = summary, success = actionResult.success))
         }
 
-        val followUpPrompt = tools.buildFollowUpPrompt(
-            userMessage = userPrompt,
-            toolName = actionResult.toolName ?: detectedTool,
-            toolResult = actionResult.resultData ?: summary.orEmpty(),
-            success = actionResult.success,
-            persona = persona
-        )
+        val followUpPrompt = if (isLocalLiteRt) {
+            "Tool `${actionResult.toolName ?: detectedTool}` result (success=${actionResult.success}):\n" +
+                "${actionResult.resultData ?: summary.orEmpty()}\n" +
+                "Reply naturally and politely in the user's language based on this result. Do NOT emit <tool_call>."
+        } else {
+            tools.buildFollowUpPrompt(
+                userMessage = userPrompt,
+                toolName = actionResult.toolName ?: detectedTool,
+                toolResult = actionResult.resultData ?: summary.orEmpty(),
+                success = actionResult.success,
+                persona = persona
+            )
+        }
 
         val secondTurnRaw = StringBuilder()
+        var secondTurnFirstTokenMs = 0L
+        var secondTurnTokens = 0
         engine.streamResponse(
             userQuery = followUpPrompt,
             thinkHarder = thinkHarder,
-            settings = settings
+            settings = settings,
+            systemInstruction = nativeSystemInstruction,
+            conversationKey = localConversationKey
         ).collect { chunk ->
-            if (firstTokenMs == 0L) firstTokenMs = System.currentTimeMillis()
-            chunkCount += chunk.split(Regex("\\s+")).count { it.isNotEmpty() }.coerceAtLeast(1)
+            if (secondTurnFirstTokenMs == 0L) secondTurnFirstTokenMs = System.currentTimeMillis()
+            if (firstTokenMs == 0L) firstTokenMs = secondTurnFirstTokenMs
+            secondTurnTokens += if (isLocalLiteRt) {
+                1
+            } else {
+                chunk.split(Regex("\\s+")).count { it.isNotEmpty() }.coerceAtLeast(1)
+            }
             secondTurnRaw.append(chunk)
             val visible = tools.stripToolCallMarkup(secondTurnRaw.toString())
             if (visible.isNotEmpty()) {
-                emit(AgentStreamEvent.PartialText(visible, computeStats(startMs, firstTokenMs, chunkCount)))
+                emit(AgentStreamEvent.PartialText(visible, computeStats(startMs, secondTurnFirstTokenMs, secondTurnTokens, sampleProcessRam = false)))
             }
         }
 
@@ -253,7 +272,7 @@ class AgentRunner(
                 finalText = finalClean,
                 actionSummary = summary,
                 actionSuccess = actionResult.success,
-                stats = computeStats(startMs, firstTokenMs, chunkCount),
+                stats = computeStats(startMs, secondTurnFirstTokenMs.takeIf { it > 0L } ?: firstTokenMs, secondTurnTokens.coerceAtLeast(chunkCount), sampleProcessRam = true),
                 attachedImage = actionResult.attachedBitmap
             )
         )
