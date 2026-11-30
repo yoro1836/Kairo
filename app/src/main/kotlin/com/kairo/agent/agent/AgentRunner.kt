@@ -86,9 +86,9 @@ class AgentRunner(
         val useNativeLocalChat = isLocalLiteRt && !includeTools
         val nativeSystemInstruction = if (useNativeLocalChat) {
             buildString {
-                append("You are Kairo, a helpful on-device AI assistant. Reply clearly and concisely in the user's language.")
+                append("You are Kairo, a concise AI assistant.")
                 if (persona != AgentPersona.DEFAULT) {
-                    append(" Style: ")
+                    append(" ")
                     append(persona.instruction)
                 }
             }

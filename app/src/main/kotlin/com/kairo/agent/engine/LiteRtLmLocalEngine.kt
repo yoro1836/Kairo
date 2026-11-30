@@ -19,17 +19,23 @@ import com.google.ai.edge.litertlm.ModelInfo
 import com.google.ai.edge.litertlm.SamplerConfig
 import com.google.ai.edge.litertlm.ThinkingConfig
 import com.kairo.agent.data.LocalAccelerator
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
 data class LiteRtLocalModel(
@@ -112,15 +118,30 @@ class LiteRtLmLocalEngine(private val appContext: Context) {
     private data class LoadedEngineKey(
         val modelPath: String,
         val accelerator: LocalAccelerator,
-        val maxTokens: Int
+        val maxTokens: Int,
+        val visionEnabled: Boolean
     )
 
     private data class ActiveEngineState(
         val key: LoadedEngineKey,
         val engine: Engine,
         val supportsVision: Boolean,
-        val resolvedAccelerator: LocalAccelerator
-    )
+        val resolvedAccelerator: LocalAccelerator,
+        val loadedAtMs: Long = android.os.SystemClock.elapsedRealtime(),
+        @Volatile var decoderExecuted: Boolean = false,
+        @Volatile var visionExecuted: Boolean = false
+    ) {
+        /**
+         * Samsung npu-session.c ABBA deadlock only happens if a >=16 MiB IMB session is closed
+         * BEFORE its first execution (while imb_async_work is pending). Only close an NPU engine
+         * once every opened modality has executed at least once and >=5s have elapsed since load.
+         */
+        fun isSafeToClose(): Boolean {
+            if (resolvedAccelerator != LocalAccelerator.NPU) return true
+            val ageOk = (android.os.SystemClock.elapsedRealtime() - loadedAtMs) >= 5_000L
+            return ageOk && decoderExecuted && (!key.visionEnabled || visionExecuted)
+        }
+    }
 
     fun modelsDir(): File {
         val base = appContext.getExternalFilesDir("models") ?: File(appContext.filesDir, "models")
@@ -160,6 +181,9 @@ class LiteRtLmLocalEngine(private val appContext: Context) {
     }
 
     fun inspectModelFile(file: File): LiteRtLocalModel {
+        val cacheKey = "${file.absolutePath}|${file.lastModified()}|${file.length()}"
+        modelInfoCache[cacheKey]?.let { return it }
+
         var supportsVision = false
         var supportsAudio = false
         var maxCtx = 2048
@@ -179,7 +203,7 @@ class LiteRtLmLocalEngine(private val appContext: Context) {
                 supportsVision = true
             }
         }
-        return LiteRtLocalModel(
+        val inspected = LiteRtLocalModel(
             path = file.absolutePath,
             displayName = LiteRtLmModelUtils.formatModelDisplayName(file.absolutePath),
             sizeBytes = file.length(),
@@ -187,6 +211,8 @@ class LiteRtLmLocalEngine(private val appContext: Context) {
             supportsAudio = supportsAudio,
             maxContextTokens = maxCtx
         )
+        modelInfoCache[cacheKey] = inspected
+        return inspected
     }
 
     suspend fun importModelFromUri(
@@ -284,8 +310,8 @@ class LiteRtLmLocalEngine(private val appContext: Context) {
 
     suspend fun warmup(modelPath: String, accelerator: LocalAccelerator): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
-            val active = ensureEngineLoaded(modelPath, accelerator)
-            val visionTag = if (active.supportsVision) " + Vision" else ""
+            val active = ensureEngineLoaded(modelPath, accelerator, needVision = false)
+            val visionTag = if (active.supportsVision) " + Vision (lazy)" else ""
             "Ready on ${active.resolvedAccelerator.shortLabel}$visionTag (${LiteRtLmModelUtils.formatModelDisplayName(modelPath)})"
         }
     }
@@ -313,12 +339,15 @@ class LiteRtLmLocalEngine(private val appContext: Context) {
             return@callbackFlow
         }
 
+        // Cancel any pending idle/background unload while an inference is active
+        cancelScheduledUnloads()
+
         val cancelled = AtomicBoolean(false)
         var conversation: Conversation? = null
         var shouldKeepConversation = false
 
         val activeState = try {
-            ensureEngineLoaded(modelPath, accelerator)
+            ensureEngineLoaded(modelPath, accelerator, needVision = (image != null))
         } catch (t: Throwable) {
             close(
                 IllegalStateException(
@@ -336,7 +365,7 @@ class LiteRtLmLocalEngine(private val appContext: Context) {
             }
             try {
                 val fullConvKey = conversationKey?.let {
-                    "$it|${activeState.key.modelPath}|${activeState.resolvedAccelerator}|$thinkHarder|$systemInstruction"
+                    "$it|${activeState.key.modelPath}|${activeState.resolvedAccelerator}|${activeState.key.visionEnabled}|$thinkHarder|$systemInstruction"
                 }
                 val conv: Conversation = synchronized(conversationLock) {
                     val existing = sharedConversation
@@ -374,8 +403,9 @@ class LiteRtLmLocalEngine(private val appContext: Context) {
                 }
                 conversation = conv
 
+                val sendingImage = image != null && activeState.supportsVision && activeState.key.visionEnabled
                 val contentItems = buildList<Content> {
-                    if (image != null && activeState.supportsVision) {
+                    if (sendingImage && image != null) {
                         val bytes = encodeBitmapForVision(image)
                         add(Content.ImageBytes(bytes))
                     }
@@ -391,7 +421,7 @@ class LiteRtLmLocalEngine(private val appContext: Context) {
                 var loggedFirstToken = false
                 Log.i(
                     TAG,
-                    "streamResponse start: promptChars=${userQuery.length}, sysChars=${systemInstruction.length}, hasImage=${image != null && activeState.supportsVision}, reusedConv=${sharedConversationTurns > 0 && shouldKeepConversation}, think=$thinkHarder"
+                    "streamResponse start: promptChars=${userQuery.length}, sysChars=${systemInstruction.length}, hasImage=$sendingImage, reusedConv=${sharedConversationTurns > 0 && shouldKeepConversation}, think=$thinkHarder"
                 )
 
                 conv.sendMessageAsync(
@@ -403,6 +433,8 @@ class LiteRtLmLocalEngine(private val appContext: Context) {
                             if (delta.isNotEmpty()) {
                                 if (!loggedFirstToken) {
                                     loggedFirstToken = true
+                                    activeState.decoderExecuted = true
+                                    if (sendingImage) activeState.visionExecuted = true
                                     Log.i(TAG, "streamResponse first token in ${System.currentTimeMillis() - reqStartMs} ms")
                                 }
                                 rawBuffer.append(delta)
@@ -423,6 +455,8 @@ class LiteRtLmLocalEngine(private val appContext: Context) {
                         }
 
                         override fun onDone() {
+                            activeState.decoderExecuted = true
+                            if (sendingImage) activeState.visionExecuted = true
                             Log.i(
                                 TAG,
                                 "streamResponse done: chars=${rawBuffer.length} in ${System.currentTimeMillis() - reqStartMs} ms"
@@ -466,6 +500,7 @@ class LiteRtLmLocalEngine(private val appContext: Context) {
                     runCatching { conversation?.close() }
                 }
                 conversation = null
+                scheduleIdleUnload()
             }
         }
 
@@ -477,7 +512,8 @@ class LiteRtLmLocalEngine(private val appContext: Context) {
 
     private suspend fun ensureEngineLoaded(
         modelPath: String,
-        requestedAccelerator: LocalAccelerator
+        requestedAccelerator: LocalAccelerator,
+        needVision: Boolean
     ): ActiveEngineState = engineMutex.withLock {
         val file = File(modelPath)
         if (!file.isFile || !file.canRead()) {
@@ -486,15 +522,31 @@ class LiteRtLmLocalEngine(private val appContext: Context) {
 
         val info = inspectModelFile(file)
         val maxTokens = info.maxContextTokens.coerceIn(512, 4096)
-        val key = LoadedEngineKey(file.absolutePath, requestedAccelerator, maxTokens)
+        val wantVision = needVision && info.supportsVision
 
         val current = sharedActiveEngine
-        if (current != null && current.key == key && current.engine.isInitialized()) {
+        // Reuse currently loaded engine if same model+accel+maxTokens AND it already satisfies vision need
+        // (e.g. a vision-enabled engine also handles subsequent text-only turns with zero reload!)
+        if (current != null &&
+            current.engine.isInitialized() &&
+            current.key.modelPath == file.absolutePath &&
+            current.key.accelerator == requestedAccelerator &&
+            current.key.maxTokens == maxTokens &&
+            (!wantVision || current.key.visionEnabled)
+        ) {
             return@withLock current
         }
 
+        val key = LoadedEngineKey(file.absolutePath, requestedAccelerator, maxTokens, wantVision)
+
         // Release any previous NPU/ENN model BEFORE opening the new one to stay inside 2 GiB SysMMU DVA!
-        releaseSharedEngineLocked()
+        if (current != null && current.resolvedAccelerator == LocalAccelerator.NPU && current.decoderExecuted) {
+            val elapsed = android.os.SystemClock.elapsedRealtime() - current.loadedAtMs
+            if (elapsed < 5_000L) {
+                delay(5_000L - elapsed)
+            }
+        }
+        releaseSharedEngineSafelyLocked("reload_for_${if (wantVision) "vision" else "text"}")
 
         val nativeLibDir = appContext.applicationInfo.nativeLibraryDir
         val cacheDir = File(appContext.cacheDir, "litertlm_cache").apply { mkdirs() }.absolutePath
@@ -505,15 +557,19 @@ class LiteRtLmLocalEngine(private val appContext: Context) {
             LocalAccelerator.CPU -> Backend.CPU(threadCount = 6)
         }
 
-        val visionAccel = LiteRtLmModelUtils.resolveVisionAccelerator(info.supportsVision, requestedAccelerator)
+        val visionAccel = if (wantVision) {
+            LiteRtLmModelUtils.resolveVisionAccelerator(true, requestedAccelerator)
+        } else {
+            null
+        }
 
-        // Primary attempt with requested accelerator (e.g. Exynos 2400 NPU for both decoder + vision)
+        // Primary attempt with requested accelerator (e.g. Exynos 2400 NPU)
         val attempts = buildList {
             add(requestedAccelerator to visionAccel)
             // CPU fallback only for GPU. After an NPU failure we must NOT keep opening/closing models:
             // the Samsung NPU driver deadlocks the whole NPU (enn_aidl-service) when sessions are closed early.
             if (requestedAccelerator == LocalAccelerator.GPU) {
-                add(LocalAccelerator.CPU to if (info.supportsVision) LocalAccelerator.CPU else null)
+                add(LocalAccelerator.CPU to if (wantVision) LocalAccelerator.CPU else null)
             }
         }
 
@@ -593,15 +649,21 @@ class LiteRtLmLocalEngine(private val appContext: Context) {
 
     suspend fun release() {
         engineMutex.withLock {
-            releaseSharedEngineLocked()
+            releaseSharedEngineSafelyLocked("explicit_release")
         }
     }
 
     companion object {
         private const val TAG = "KairoLiteRtLm"
+        private const val IDLE_UNLOAD_MS = 60_000L
+        private const val BACKGROUND_UNLOAD_DELAY_MS = 10_000L
+
         private val engineMutex = Mutex()
         private val inferenceMutex = Mutex()
         private val conversationLock = Any()
+        private val timerLock = Any()
+        private val lifecycleScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        private val modelInfoCache = ConcurrentHashMap<String, LiteRtLocalModel>()
 
         @Volatile
         private var sharedActiveEngine: ActiveEngineState? = null
@@ -611,22 +673,94 @@ class LiteRtLmLocalEngine(private val appContext: Context) {
         private var sharedConversationKey: String? = null
         @Volatile
         private var sharedConversationTurns: Int = 0
+        @Volatile
+        private var idleUnloadJob: Job? = null
+        @Volatile
+        private var backgroundUnloadJob: Job? = null
 
-        private fun releaseSharedEngineLocked() {
-            synchronized(conversationLock) {
-                runCatching { sharedConversation?.close() }
-                sharedConversation = null
-                sharedConversationKey = null
-                sharedConversationTurns = 0
-            }
-            val prev = sharedActiveEngine
-            sharedActiveEngine = null
-            if (prev != null) {
-                runCatching { prev.engine.close() }
+        private fun cancelScheduledUnloads() {
+            synchronized(timerLock) {
+                idleUnloadJob?.cancel()
+                idleUnloadJob = null
+                backgroundUnloadJob?.cancel()
+                backgroundUnloadJob = null
             }
         }
 
+        private fun scheduleIdleUnload() {
+            synchronized(timerLock) {
+                idleUnloadJob?.cancel()
+                idleUnloadJob = lifecycleScope.launch {
+                    delay(IDLE_UNLOAD_MS)
+                    tryAutoUnload("idle_60s")
+                }
+            }
+        }
+
+        fun onAppForegrounded() {
+            synchronized(timerLock) {
+                backgroundUnloadJob?.cancel()
+                backgroundUnloadJob = null
+            }
+        }
+
+        fun onAppBackgrounded() {
+            synchronized(timerLock) {
+                backgroundUnloadJob?.cancel()
+                backgroundUnloadJob = lifecycleScope.launch {
+                    delay(BACKGROUND_UNLOAD_DELAY_MS)
+                    tryAutoUnload("background")
+                }
+            }
+        }
+
+        private suspend fun tryAutoUnload(reason: String) {
+            if (inferenceMutex.isLocked) {
+                Log.i(TAG, "Skip auto-unload ($reason): inference is active")
+                return
+            }
+            if (!inferenceMutex.tryLock()) return
+            try {
+                engineMutex.withLock {
+                    releaseSharedEngineSafelyLocked(reason)
+                }
+            } finally {
+                inferenceMutex.unlock()
+            }
+        }
+
+        private fun releaseSharedEngineSafelyLocked(reason: String) {
+            val prev = sharedActiveEngine ?: return
+            synchronized(conversationLock) {
+                runCatching { sharedConversation?.close() }
+                sharedConversation = null
+                sharedConversationKey = null
+                sharedConversationTurns = 0
+            }
+            if (!prev.isSafeToClose()) {
+                Log.w(
+                    TAG,
+                    "Deferring NPU close ($reason) because an opened NPU session has not executed yet (decoder=${prev.decoderExecuted}, vision=${prev.visionExecuted})"
+                )
+                return
+            }
+            sharedActiveEngine = null
+            val t0 = android.os.SystemClock.elapsedRealtime()
+            runCatching { prev.engine.close() }
+                .onSuccess {
+                    Log.i(TAG, "LiteRT-LM unloaded ($reason) in ${android.os.SystemClock.elapsedRealtime() - t0} ms")
+                }
+                .onFailure { err ->
+                    Log.w(TAG, "LiteRT-LM close warning ($reason): ${err.message}")
+                }
+        }
+
+        private fun releaseSharedEngineLocked() {
+            releaseSharedEngineSafelyLocked("release")
+        }
+
         fun shutdownSharedSync() {
+            cancelScheduledUnloads()
             synchronized(conversationLock) {
                 runCatching { sharedConversation?.close() }
                 sharedConversation = null
@@ -635,7 +769,7 @@ class LiteRtLmLocalEngine(private val appContext: Context) {
             }
             val prev = sharedActiveEngine
             sharedActiveEngine = null
-            if (prev != null) {
+            if (prev != null && prev.isSafeToClose()) {
                 runCatching { prev.engine.close() }
             }
         }

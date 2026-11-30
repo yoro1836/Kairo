@@ -34,4 +34,16 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+
+    override fun onStart() {
+        super.onStart()
+        com.kairo.agent.engine.LiteRtLmLocalEngine.onAppForegrounded()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (!isChangingConfigurations) {
+            com.kairo.agent.engine.LiteRtLmLocalEngine.onAppBackgrounded()
+        }
+    }
 }
