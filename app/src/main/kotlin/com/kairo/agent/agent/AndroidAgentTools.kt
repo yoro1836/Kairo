@@ -391,7 +391,7 @@ class AndroidAgentTools(
     }
 
     private fun unwrapRunActionArgs(args: JSONObject): Pair<String, JSONObject> {
-        val inner = args.optString("tool").trim()
+        val inner = args.optString("tool").ifBlank { args.optString("name") }.trim()
         val innerArgs = when (val raw = args.opt("args")) {
             is JSONObject -> raw
             is String -> if (raw.isBlank()) JSONObject() else parseFlexibleArgs(raw)
@@ -406,7 +406,7 @@ class AndroidAgentTools(
      */
     fun unwrapRunAction(rawOutput: String): String {
         val match = LFM_XML_CALL_REGEX.find(rawOutput) ?: return rawOutput
-        if (match.groupValues[1].trim() != "run_action") return rawOutput
+        if (match.groupValues[1].trim() !in setOf("run_action", "run_tool")) return rawOutput
         val (inner, innerArgs) = unwrapRunActionArgs(parseLfmXmlParams(match.groupValues[2]))
         if (inner.isBlank()) return rawOutput
         val call = buildString {
@@ -468,7 +468,19 @@ class AndroidAgentTools(
         attachedImage: Bitmap?,
         rootPowerMode: Boolean
     ): AgentActionResult {
-        if (tool == "run_action") {
+        if (tool == "device_info") {
+            val parts = listOf(getDeviceStatus(), getStorageAndMemory(), getCurrentTime())
+            return AgentActionResult(
+                executed = true,
+                summary = "Read device info",
+                resultData = parts.mapNotNull { it.resultData ?: it.summary }.joinToString("\n"),
+                success = parts.any { it.success }
+            )
+        }
+        if (tool == "find_tool") {
+            return dispatchTool("search_tools", args, attachedImage, rootPowerMode)
+        }
+        if (tool == "run_action" || tool == "run_tool") {
             val (inner, innerArgs) = unwrapRunActionArgs(args)
             if (inner.isBlank() || inner == "run_action" || inner in setOf("search_tools", "find_tools", "list_tools")) {
                 return AgentActionResult(executed = true, summary = "Action failed: missing tool name", resultData = "run_action needs a tool name from search_tools", success = false)

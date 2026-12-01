@@ -321,9 +321,23 @@ object LocalToolCatalog {
         )
     )
 
+    /**
+     * Compact tool set for models that prefill one token at a time on the NPU (Gemma 4 E2B DVA-1920 bundle):
+     * system + tools = ~160 tokens instead of ~355 (measured with the Gemma 4 chat template + tokenizer).
+     */
+    fun nativeToolSpecsCompact(): List<String> = listOf(
+        spec("device_info", "Battery, network, model, time, storage"),
+        spec("find_tool", "Find a phone action tool", "query" to ""),
+        spec("run_tool", "Run a found tool", "name" to "", "args" to "JSON")
+    )
+
     private fun spec(name: String, description: String, vararg params: Pair<String, String>): String {
         val props = org.json.JSONObject()
-        params.forEach { (k, d) -> props.put(k, org.json.JSONObject().put("type", "string").put("description", d)) }
+        params.forEach { (k, d) ->
+            val prop = org.json.JSONObject().put("type", "string")
+            if (d.isNotEmpty()) prop.put("description", d)
+            props.put(k, prop)
+        }
         val parameters = org.json.JSONObject().put("type", "object").put("properties", props)
         if (params.isNotEmpty()) parameters.put("required", org.json.JSONArray(params.map { it.first }))
         return org.json.JSONObject()
@@ -371,7 +385,7 @@ object LocalToolCatalog {
         }
         return org.json.JSONObject()
             .put("matching_tools", arr)
-            .put("next", "Call run_action with tool=<name> and args=<JSON parameters>, or answer directly if none fits.")
+            .put("next", "Call run_tool / run_action with the tool name and JSON args, or answer directly if none fits.")
             .toString()
     }
 

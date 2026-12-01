@@ -391,10 +391,15 @@ class LiteRtLmLocalEngine(private val appContext: Context) {
                             topP = 0.95,
                             temperature = if (thinkHarder) 0.2 else 0.4
                         )
+                        // Gemma-style bundles (TF_LITE_AUX) run on LiteRT-LM's NPU executor, whose
+                        // fast path is in-executor greedy argmax over the int16 logits (what Box uses).
+                        // A SamplerConfig forces dequantizing all 262k logits on the CPU every token.
+                        val npuExecutorModel = activeState.resolvedAccelerator == LocalAccelerator.NPU &&
+                            isAuxNpuModel(activeState.key.modelPath)
                         val convConfig = ConversationConfig(
                             systemInstruction = systemInstruction.takeIf { it.isNotBlank() }?.let { Contents.of(Content.Text(it)) },
                             tools = nativeTools.map { spec -> tool(JsonSpecTool(spec)) },
-                            samplerConfig = sampler,
+                            samplerConfig = if (npuExecutorModel) null else sampler,
                             // Kairo executes tools itself (permission prompts, Android APIs), so the
                             // SDK only renders the tool specs into the model's native chat template.
                             automaticToolCalling = false,
@@ -473,6 +478,15 @@ class LiteRtLmLocalEngine(private val appContext: Context) {
                         }
 
                         override fun onDone() {
+                            runCatching {
+                                val b = conv.getBenchmarkInfo()
+                                Log.i(
+                                    TAG,
+                                    "bench: prefill ${b.lastPrefillTokenCount} tok @ ${"%.2f".format(b.lastPrefillTokensPerSecond)} tok/s, " +
+                                        "decode ${b.lastDecodeTokenCount} tok @ ${"%.2f".format(b.lastDecodeTokensPerSecond)} tok/s, " +
+                                        "ttft ${"%.2f".format(b.timeToFirstTokenInSecond)}s, marks=${b.markDurationsInSecond}"
+                                )
+                            }
                             activeState.decoderExecuted = true
                             if (sendingImage) activeState.visionExecuted = true
                             Log.i(
@@ -613,6 +627,13 @@ class LiteRtLmLocalEngine(private val appContext: Context) {
                 // instead of by file descriptor. Read by the dispatch at model-open time.
                 val memLoad = File("/sdcard/Download/kairo_npu_memload").exists()
                 runCatching {
+                    @OptIn(com.google.ai.edge.litertlm.ExperimentalApi::class)
+                    run {
+                        com.google.ai.edge.litertlm.ExperimentalFlags.enableBenchmark = true
+                        com.google.ai.edge.litertlm.ExperimentalFlags.enableNeonForNpuGreedySampling = true
+                    }
+                }
+                runCatching {
                     if (memLoad) android.system.Os.setenv("LITERT_SAMSUNG_FORCE_MEMORY_LOAD", "1", true)
                     else android.system.Os.unsetenv("LITERT_SAMSUNG_FORCE_MEMORY_LOAD")
                 }
@@ -657,6 +678,10 @@ class LiteRtLmLocalEngine(private val appContext: Context) {
             }
         }
     }
+
+    /** Bundles with a TF_LITE_AUX section (Gemma NPU builds) use LiteRT-LM's dedicated NPU executor. */
+    private fun isAuxNpuModel(modelPath: String): Boolean =
+        File(modelPath).name.lowercase().contains("gemma")
 
     /** If the SDK already parsed tool calls, re-emit them as LFM XML so the agent parser sees them. */
     private fun toolCallsAsLfmXml(message: Message): String {

@@ -81,7 +81,11 @@ class AgentRunner(
 
         // A/B switch: marker file -> plain chat like Box (no system instruction, no tool specs)
         val plainPrompt = isLocalLiteRt && java.io.File("/sdcard/Download/kairo_plain_prompt").exists()
-        val nativeSystemInstruction = if (isLocalLiteRt && !plainPrompt) {
+        // Gemma 4 NPU bundle prefills one token per decode step: keep system + tools tiny (~160 tokens).
+        val compactPrompt = isLocalLiteRt && java.io.File(settings.liteRtModelPath).name.lowercase().contains("gemma")
+        val nativeSystemInstruction = if (isLocalLiteRt && !plainPrompt && compactPrompt) {
+            "You are Kairo. Use tools for phone info/actions."
+        } else if (isLocalLiteRt && !plainPrompt) {
             tools.buildLocalSystemInstruction(
                 persona = persona,
                 rootPowerMode = settings.rootPowerMode,
@@ -121,7 +125,11 @@ class AgentRunner(
         } else {
             null
         }
-        val nativeTools = if (isLocalLiteRt && !plainPrompt) LocalToolCatalog.nativeToolSpecs() else emptyList()
+        val nativeTools = when {
+            !isLocalLiteRt || plainPrompt -> emptyList()
+            compactPrompt -> LocalToolCatalog.nativeToolSpecsCompact()
+            else -> LocalToolCatalog.nativeToolSpecs()
+        }
         val firstTurnRaw = StringBuilder()
 
         engine.streamResponse(
@@ -463,7 +471,7 @@ class AgentRunner(
     private enum class MicroAgentRoute { TOOL_ACTION, SUMMARIZE, MEMORY_QUERY, GENERAL }
 
     private companion object {
-        val TOOL_DISCOVERY_NAMES = setOf("search_tools", "find_tools", "list_tools")
+        val TOOL_DISCOVERY_NAMES = setOf("search_tools", "find_tools", "list_tools", "find_tool")
         const val MAX_LOCAL_TOOL_ROUNDS = 3
         val DANGEROUS_TOOLS = setOf(
             "call_person", "dial_phone", "text_person", "send_sms",
