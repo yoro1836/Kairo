@@ -1,3 +1,5 @@
+@file:OptIn(com.google.ai.edge.litertlm.ExperimentalApi::class)
+
 package com.kairo.agent.engine
 
 import android.content.Context
