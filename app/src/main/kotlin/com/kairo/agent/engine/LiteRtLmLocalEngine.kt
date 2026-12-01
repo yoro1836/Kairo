@@ -15,6 +15,7 @@ import com.google.ai.edge.litertlm.Conversation
 import com.google.ai.edge.litertlm.ConversationConfig
 import com.google.ai.edge.litertlm.Engine
 import com.google.ai.edge.litertlm.EngineConfig
+import com.google.ai.edge.litertlm.ExperimentalFlags
 import com.google.ai.edge.litertlm.Message
 import com.google.ai.edge.litertlm.MessageCallback
 import com.google.ai.edge.litertlm.ModelInfo
@@ -639,6 +640,10 @@ class LiteRtLmLocalEngine(private val appContext: Context) {
                 // /sdcard/Download/kairo_npu_memload exists, open ENN models from memory (old Box path)
                 // instead of by file descriptor. Read by the dispatch at model-open time.
                 val memLoad = File("/sdcard/Download/kairo_npu_memload").exists()
+                // Opt in for a Gemma NPU comparison and keep the SDK/model default otherwise.
+                val handwrittenKvUpdate = mainAccel == LocalAccelerator.NPU &&
+                    isAuxNpuModel(file.absolutePath) &&
+                    File("/sdcard/Download/kairo_npu_handwritten_kv").exists()
                 runCatching {
                     @OptIn(com.google.ai.edge.litertlm.ExperimentalApi::class)
                     run {
@@ -650,10 +655,19 @@ class LiteRtLmLocalEngine(private val appContext: Context) {
                     if (memLoad) android.system.Os.setenv("LITERT_SAMSUNG_FORCE_MEMORY_LOAD", "1", true)
                     else android.system.Os.unsetenv("LITERT_SAMSUNG_FORCE_MEMORY_LOAD")
                 }
-                Log.i(TAG, "Samsung dispatch model load: ${if (memLoad) "memory" else "fd"}")
+                Log.i(
+                    TAG,
+                    "Samsung dispatch model load: ${if (memLoad) "memory" else "fd"}, handwrittenKv=$handwrittenKvUpdate"
+                )
                 candidate = Engine(cfg)
                 val t0 = android.os.SystemClock.elapsedRealtime()
-                candidate.initialize()
+                val previousKvUpdate = ExperimentalFlags.useHwCacheUpdateForNpu
+                try {
+                    if (handwrittenKvUpdate) ExperimentalFlags.useHwCacheUpdateForNpu = true
+                    candidate.initialize()
+                } finally {
+                    ExperimentalFlags.useHwCacheUpdateForNpu = previousKvUpdate
+                }
                 Log.i(TAG, "LiteRT-LM ready: main=$mainAccel vision=$visAccel in ${android.os.SystemClock.elapsedRealtime() - t0} ms")
                 val loaded = ActiveEngineState(
                     key = key,
