@@ -441,12 +441,16 @@ class LiteRtLmLocalEngine(private val appContext: Context) {
                 val doneSignal = kotlinx.coroutines.CompletableDeferred<Throwable?>()
                 val rawBuffer = StringBuilder()
                 var lastEmitted = ""
+                var callbackCount = 0
+                var textChars = 0
+                var toolCallCount = 0
+                var channelChars = 0
 
                 val reqStartMs = System.currentTimeMillis()
                 var loggedFirstToken = false
                 Log.i(
                     TAG,
-                    "streamResponse start: promptChars=${userQuery.length}, sysChars=${systemInstruction.length}, hasImage=$sendingImage, reusedConv=${sharedConversationTurns > 0 && shouldKeepConversation}, think=$thinkHarder"
+                    "streamResponse start: promptChars=${userQuery.length}, sysChars=${systemInstruction.length}, toolSpecs=${nativeTools.size}, toolResponse=${toolResponseName != null}, hasImage=$sendingImage, reusedConv=${sharedConversationTurns > 0 && shouldKeepConversation}, think=$thinkHarder"
                 )
 
                 conv.sendMessageAsync(
@@ -454,7 +458,12 @@ class LiteRtLmLocalEngine(private val appContext: Context) {
                     callback = object : MessageCallback {
                         override fun onMessage(message: Message) {
                             if (cancelled.get()) return
-                            val delta = extractMessageText(message) + toolCallsAsLfmXml(message)
+                            callbackCount++
+                            val text = extractMessageText(message)
+                            textChars += text.length
+                            toolCallCount += message.toolCalls.size
+                            channelChars += message.channels.values.sumOf { it.length }
+                            val delta = text + toolCallsAsLfmXml(message)
                             if (delta.isNotEmpty()) {
                                 if (!loggedFirstToken) {
                                     loggedFirstToken = true
@@ -493,7 +502,9 @@ class LiteRtLmLocalEngine(private val appContext: Context) {
                             if (sendingImage) activeState.visionExecuted = true
                             Log.i(
                                 TAG,
-                                "streamResponse done: chars=${rawBuffer.length} in ${System.currentTimeMillis() - reqStartMs} ms"
+                                "streamResponse done: chars=${rawBuffer.length}, visibleChars=${lastEmitted.length}, " +
+                                    "callbacks=$callbackCount, textChars=$textChars, toolCalls=$toolCallCount, " +
+                                    "channelChars=$channelChars in ${System.currentTimeMillis() - reqStartMs} ms"
                             )
                             doneSignal.complete(null)
                         }

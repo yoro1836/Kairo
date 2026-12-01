@@ -2,7 +2,7 @@ name: Build Exynos NPU APK
 
 on:
   push:
-    branches: [feat/litertlm-exynos-npu]
+    branches: [feat/litertlm-exynos-npu, diagnostics/gemma-npu-response]
   workflow_dispatch:
 
 permissions:
@@ -41,6 +41,7 @@ jobs:
           ./gradlew --build-cache --parallel testDebugUnitTest assembleDebug --no-daemon
 
       - name: Publish APK (release npu-latest)
+        if: github.ref == 'refs/heads/feat/litertlm-exynos-npu'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

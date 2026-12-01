@@ -2,6 +2,7 @@ package com.kairo.agent.agent
 
 import android.graphics.Bitmap
 import com.kairo.agent.data.AgentSettings
+import com.kairo.agent.data.LocalAccelerator
 import com.kairo.agent.engine.GemmaAssistantEngine
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
@@ -79,10 +80,16 @@ class AgentRunner(
             (settings.backendMode == com.kairo.agent.data.EngineBackendMode.AUTO && settings.liteRtModelPath.isNotBlank())
         val explicitToolMatch = Regex("""(?:^|\s)[/@]([a-z_]{3,})\b""").find(userPrompt.trim())
 
-        // A/B switch: marker file -> plain chat like Box (no system instruction, no tool specs)
-        val plainPrompt = isLocalLiteRt && java.io.File("/sdcard/Download/kairo_plain_prompt").exists()
-        // Gemma 4 NPU bundle prefills one token per decode step: keep system + tools tiny (~160 tokens).
-        val compactPrompt = isLocalLiteRt && java.io.File(settings.liteRtModelPath).name.lowercase().contains("gemma")
+        val compactPrompt = isLocalLiteRt &&
+            java.io.File(settings.liteRtModelPath).name.contains("gemma", ignoreCase = true)
+        // Gemma on Exynos can stop before emitting text after the tool preface, even for a greeting.
+        // Keep the preface for tool requests and leave ordinary chat on the plain NPU path.
+        val gemmaNpuChat = compactPrompt &&
+            settings.liteRtAccelerator == LocalAccelerator.NPU &&
+            (route == MicroAgentRoute.GENERAL || route == MicroAgentRoute.SUMMARIZE) &&
+            explicitToolMatch == null
+        val plainPrompt = gemmaNpuChat ||
+            (isLocalLiteRt && java.io.File("/sdcard/Download/kairo_plain_prompt").exists())
         val nativeSystemInstruction = if (isLocalLiteRt && !plainPrompt && compactPrompt) {
             "You are Kairo. Use tools for phone info/actions."
         } else if (isLocalLiteRt && !plainPrompt) {
